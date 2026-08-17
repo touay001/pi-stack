@@ -77,6 +77,17 @@ host:
 ./scripts/install.sh --configs   # + restore configs/llama-swap/systemd (backs up first)
 ```
 
+## Manual model unload
+
+`globalTTL: 0` — llama-swap NEVER auto-unloads (idle-unload → reload re-init triggers the
+MTP-speculative CUDA crash on ornith; see docs). Free VRAM manually when needed:
+
+```sh
+curl http://127.0.0.1:8080/unload     # unloads the resident model
+```
+
+Swapping models (requesting a different model id) still loads/unloads on demand as usual.
+
 ## Version tracking
 
 `VERSIONS.md` pins host (OS/kernel/GPU/driver), core stack (pi, prime-agent, node,

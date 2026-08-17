@@ -14,7 +14,8 @@
 
 # --- global settings ---
 healthCheckTimeout: 300      # seconds to wait for a model to report healthy
-globalTTL: 3600              # was 300: idle-unload -> reload re-init triggers MTP-spec CUDA crash; stay warm
+globalTTL: 0                 # NEVER auto-unload (manual only): idle-unload -> reload re-init triggers
+                             # the MTP-spec CUDA crash. Free VRAM manually: curl http://127.0.0.1:8080/unload
 unloadTimeout: 15            # graceful shutdown window before SIGKILL
 startPort: 5800              # ${PORT} starts here and increments per model
 logLevel: info
@@ -48,7 +49,6 @@ models:
   #
   #####################################################################
   "muse-glimmer":
-    ttl: 3600              # override globalTTL (300): longer idle window — muse-glimmer reloads are expensive
     cmd: |
       env CUDA_VISIBLE_DEVICES=0,1 /home/akram/.config/llama.cpp-0b1bad1/build/bin/llama-server --port ${PORT}
       -m /home/akram/models/Muse-Glimmer-30B-GGUF/muse-glimmer-30B-kquant-17gb.gguf
@@ -80,7 +80,6 @@ models:
   #
   #####################################################################
   "ornith1.0-35b-nvfp4":
-    ttl: 3600              # override globalTTL (300): longer idle window — ornith reloads are expensive
     # UUID pin (immune to CUDA_DEVICE_ORDER): 5060 Ti first (Blackwell = native NVFP4), then 4070 Ti SUPER.
     # --tensor-split 0.65,0.35 => 65% of layers land on the 5060 Ti regardless of launch environment.
     cmd: |
@@ -115,7 +114,6 @@ models:
 
 
   "ornith1.0-35b-nvfp4-nospec":
-    ttl: 3600
     # Identical weights/tuning to ornith1.0-35b-nvfp4 but WITHOUT MTP speculative
     # decoding: the draft-mtp path (common_speculative_impl_draft_mtp -> CUDA
     # sync) is the one that aborts after idle-reload cycles. Use this model id
