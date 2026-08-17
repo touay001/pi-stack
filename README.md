@@ -89,10 +89,16 @@ llama-swap, llama-server build, pythons), the full kernel-venv freeze, model fil
 
 ## Known platform constraints (learned the hard way — see docs)
 
-- **prime-agent runs extensions in a daemon worker**: no `ctx.ui.theme` (access can
-  throw); `setWidget` only forwards `string[]` across the RPC bridge (factory functions
-  silently dropped); ANSI escapes survive in string lines. Hence `RAW_THEME` in
-  `extensions/prime/tok-per-sec.ts`.
+- **prime ships a NATIVE persistent-ipython tool (`ipython`, own forkserver +
+  `~/.prime/agent/kernel-venv`)** — do NOT port pi's kernel extension there (tool-name
+  collision); prime's SYSTEM.md example uses the native tool name. pi uses the kernel/
+  extension here (tool name `ipython_execute`).
+- **prime runs extensions in a daemon worker**: new/changed extensions require a daemon
+  restart (`pkill -x prime-agent`; it respawns per invocation) — otherwise the model
+  literally cannot see the new tools. Also: no `ctx.ui.theme` (access can
+  throw); `setWidget` only forwards `string[]` across the RPC bridge (factory
+  functions silently dropped); ANSI escapes survive in string lines. Hence `RAW_THEME` in
+  `extensions/prime/tok-per-sec.ts` and `safeNotify` guards in the ported utilities.
 - `setFooter` is a single global slot in pi — footer segments must live in one extension.
 - pi/prime print-mode `maxTokens` bugs: a model entry without `maxTokens` produced
   1-token-capped silent failures (both configs fixed here).

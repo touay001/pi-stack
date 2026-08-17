@@ -64,6 +64,12 @@ for f in "$REPO"/extensions/prime/*; do
   [ -f "$f" ] || continue
   link_one "$f" "/home/akram/.prime/agent/extensions/$(basename "$f")"
 done
+# NOTE: no kernel/ port for prime — prime-agent ships a NATIVE persistent
+# ipython tool (tool name: `ipython`, forkserver + ~/.prime/agent/kernel-venv).
+# Porting pi's kernel extension would collide with it.
+
+echo "== prime SYSTEM.md (native ipython tool name in the example) =="
+link_one "$REPO/config/prime/SYSTEM.md" "/home/akram/.prime/agent/SYSTEM.md"
 
 if [ "$DO_VENV" = 1 ]; then
   echo "== iKernel venv (uv) =="
