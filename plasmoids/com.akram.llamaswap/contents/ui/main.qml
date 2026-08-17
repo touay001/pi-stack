@@ -51,7 +51,6 @@ PlasmoidItem {
             return qsTr("Select a model to load:");
         if (page === "confirmLoad")
             return loadedModel !== ""
-                ? qsTr("Load '%1'? This unloads '%2' first.").arg(pendingLoadId).arg(loadedModel)
                 ? qsTr("Load '%1'? This unloads '%2' first.", "\n").arg(pendingLoadId).arg(loadedModel)
                 : qsTr("Load '%1'?").arg(pendingLoadId);
 
@@ -92,7 +91,6 @@ PlasmoidItem {
                 serviceState = !id
                     ? qsTr("no model loaded")
                     : (status === "loaded" || status === "running"
-                        ? qsTr("model resident")
                         ? qsTr("Model Resident")
                         : qsTr("model %1").arg(status));
             } catch (e) {
