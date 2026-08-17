@@ -1,0 +1,15 @@
+[Desktop Entry]
+Comment=LlamaSwap system tray manager
+Exec=/usr/bin/python3 %F tray_app.py --server http://127.0.0.1 --port 8080
+Icon=org.kde.plasma.icons
+Name=LlamaSwap Tray
+NoDisplay=true
+OnlyShowIn=plasma;
+StartupNotify=false
+Type=Application
+X-KDE-PluginInfo-Author=Akram Shaikh
+X-KDE-PluginInfo-Email=a.sh@proton.me
+X-KDE-PluginInfo-License=MIT
+X-KDE-PluginInfo-Version=0.1
+X-KDE-PluginInfo-Name=llama-swap
+X-KDE-PluginInfo-Category=SystemInformation

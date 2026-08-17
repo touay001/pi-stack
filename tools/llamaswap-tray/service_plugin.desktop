@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=org.kde.llamaswaptray
+Exec=/usr/bin/python3 %F tray_app.py --daemon-mode --server http://127.0.0.1 --port 8080
+User=akram
+Group=users

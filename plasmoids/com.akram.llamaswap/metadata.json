@@ -1,0 +1,22 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "akram"
+            }
+        ],
+        "Category": "System Information",
+        "Comment": "Load/unload llama-swap resident models from the system tray",
+        "Description": "llama-swap control: load/unload the resident model with confirmation",
+        "EnabledByDefault": true,
+        "Icon": "cpu",
+        "Id": "com.akram.llamaswap",
+        "License": "MIT",
+        "Name": "llama-swap Control",
+        "Version": "1.1"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-NotificationArea": "true",
+    "X-Plasma-NotificationAreaCategory": "SystemServices"
+}

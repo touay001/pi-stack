@@ -71,6 +71,16 @@ done
 echo "== prime SYSTEM.md (native ipython tool name in the example) =="
 link_one "$REPO/config/prime/SYSTEM.md" "/home/akram/.prime/agent/SYSTEM.md"
 
+echo "== Plasma applet (llama-swap tray control) =="
+mkdir -p /home/akram/.local/share/plasma/plasmoids
+link_one "$REPO/plasmoids/com.akram.llamaswap" \
+         "/home/akram/.local/share/plasma/plasmoids/com.akram.llamaswap"
+# refresh the plugin cache so plasmashell sees it without a logout:
+kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+echo "  added to ~/.local/share/plasma/plasmoids (sycoca refreshed)"
+echo "  -> add to tray: right-click the system tray > Configure System Tray > Entries"
+echo "     > enable 'llama-swap Control' (restart plasmashell if it was open during install)"
+
 if [ "$DO_VENV" = 1 ]; then
   echo "== iKernel venv (uv) =="
   VENV=/home/akram/.pi/agent/extensions/kernel/venv
