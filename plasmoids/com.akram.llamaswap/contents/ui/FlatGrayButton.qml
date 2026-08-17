@@ -14,7 +14,8 @@ QQC2.Button {
     id: btn
     readonly property color flatColor: Kirigami.Theme.alternateBackgroundColor
     implicitHeight: Kirigami.Units.gridUnit * 1.7
-    Layout.fillWidth: true
+    leftPadding: Kirigami.Units.gridUnit * 1.2
+    rightPadding: Kirigami.Units.gridUnit * 1.2
     font.pixelSize: Kirigami.Units.gridUnit * 0.8
     spacing: Kirigami.Units.smallSpacing
     opacity: enabled ? 1.0 : 0.4

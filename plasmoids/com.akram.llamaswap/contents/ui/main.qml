@@ -201,34 +201,35 @@ PlasmoidItem {
             }
         }
 
-        // ── message area (always above the buttons) ─────────────────────
-        Rectangle {
+        // ── message area (borderless; title + detail + description) ─────
+        ColumnLayout {
             Layout.fillWidth: true
-            implicitHeight: messageCol.implicitHeight + Kirigami.Units.largeSpacing * 2
-            radius: Kirigami.Units.smallSpacing
-            color: Kirigami.Theme.backgroundColor
+            Layout.leftMargin: Kirigami.Units.largeSpacing
+            Layout.rightMargin: Kirigami.Units.largeSpacing
+            spacing: Kirigami.Units.smallSpacing / 2
 
-            ColumnLayout {
-                id: messageCol
-                anchors.fill: parent
-                anchors.margins: Kirigami.Units.largeSpacing
-                spacing: 0
-
-                QQC2.Label {
-                    text: root.messageTitle
-                    font.bold: true
-                    font.pixelSize: Kirigami.Units.gridUnit * 0.85
-                    wrapMode: Text.WordWrap
-                    Layout.fillWidth: true
-                }
-                QQC2.Label {
-                    visible: text !== ""
-                    text: root.messageDetail
-                    color: Kirigami.Theme.disabledTextColor
-                    font.pixelSize: Kirigami.Units.gridUnit * 0.75
-                    wrapMode: Text.WordWrap
-                    Layout.fillWidth: true
-                }
+            QQC2.Label {
+                text: root.messageTitle
+                font.bold: true
+                font.pixelSize: Kirigami.Units.gridUnit * 0.85
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+            QQC2.Label {
+                visible: text !== ""
+                text: root.messageDetail
+                color: Kirigami.Theme.disabledTextColor
+                font.pixelSize: Kirigami.Units.gridUnit * 0.75
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+            QQC2.Label {
+                text: qsTr("Load or unload the llama.cpp model server to control GPU memory.")
+                color: Kirigami.Theme.disabledTextColor
+                opacity: 0.7
+                font.pixelSize: Kirigami.Units.gridUnit * 0.7
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
             }
         }
 
@@ -269,9 +270,16 @@ PlasmoidItem {
 
         Item { Layout.fillHeight: visible; visible: root.page !== "loadModel" }
 
-        // ── button row (flat gray, same style everywhere) ───────────────
+        // ── floating button row (centered; offset from sides and bottom) ─
+        Item {
+        Layout.fillWidth: true
+        Layout.bottomMargin: Kirigami.Units.largeSpacing * 2
+        implicitHeight: btnRow.implicitHeight
+
         RowLayout {
-            Layout.fillWidth: true
+            id: btnRow
+            anchors.horizontalCenter: parent.horizontalCenter
+            width: Math.min(implicitWidth, parent.width - Kirigami.Units.gridUnit * 2)
             spacing: Kirigami.Units.smallSpacing
 
             // main page: [Unload] [Load …]
@@ -316,11 +324,11 @@ PlasmoidItem {
             // load page: [Cancel] full width
             FlatGrayButton {
                 visible: root.page === "loadModel"
-                Layout.fillWidth: true
                 icon.name: "dialog-cancel"
                 text: qsTr("Cancel")
                 onClicked: root.minimizeToTray()
             }
         }
+        } // floating wrapper
     }
 }
