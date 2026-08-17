@@ -26,43 +26,6 @@ import org.kde.plasma.core as PlasmaCore
 import org.kde.plasma.plasmoid
 import org.kde.kirigami as Kirigami
 
-// Flat gray button — the widget's single button style.
-component FlatGrayButton : QQC2.Button {
-    id: btn
-    readonly property color flatColor: Kirigami.Theme.alternateBackgroundColor
-    implicitHeight: Kirigami.Units.gridUnit * 1.7
-    Layout.fillWidth: true
-    font.pixelSize: Kirigami.Units.gridUnit * 0.8
-    spacing: Kirigami.Units.smallSpacing
-    opacity: enabled ? 1.0 : 0.4
-    background: Rectangle {
-        radius: Kirigami.Units.smallSpacing
-        border.width: 0
-        color: !btn.enabled ? btn.flatColor
-            : btn.pressed ? Qt.darker(btn.flatColor, 1.25)
-            : btn.hovered ? Qt.lighter(btn.flatColor, 1.18)
-            : btn.flatColor
-        Behavior on color { ColorAnimation { duration: 100 } }
-    }
-    contentItem: RowLayout {
-        spacing: btn.spacing
-        Kirigami.Icon {
-            visible: !!btn.icon.name
-            source: btn.icon.name
-            implicitWidth: Kirigami.Units.iconSizes.small
-            implicitHeight: implicitWidth
-        }
-        QQC2.Label {
-            text: btn.text
-            font: btn.font
-            color: Kirigami.Theme.textColor
-            horizontalAlignment: Text.AlignHCenter
-            verticalAlignment: Text.AlignVCenter
-            Layout.fillWidth: true
-        }
-    }
-}
-
 PlasmoidItem {
     id: root
 
