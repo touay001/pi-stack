@@ -154,10 +154,13 @@ PlasmoidItem {
 
     Plasmoid.icon: "cpu"
 
-    // note: llama-swap reports "loaded" (not "running") for a resident model
-    Plasmoid.status: loadedModel !== ""
-        ? PlasmaCore.Types.ActiveStatus
-        : PlasmaCore.Types.PassiveStatus
+    // ALWAYS ActiveStatus: this is a control surface, not a passive status
+    // indicator — status-driven visibility made the icon jump between the
+    // tray row and the hidden-icons ("^") popup whenever no model was
+    // resident, which read as "the widget disappearing". Override per-entry
+    // ("Always shown / Always hidden / Shown when relevant") still possible
+    // from the tray entry's own config.
+    Plasmoid.status: PlasmaCore.Types.ActiveStatus
 
 
     // ── popup ───────────────────────────────────────────────────────────
