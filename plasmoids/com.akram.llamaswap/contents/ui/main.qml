@@ -204,7 +204,7 @@ PlasmoidItem {
             Layout.fillWidth: true
         }
 
-        QQC2.Separator { Layout.fillWidth: true }
+        Kirigami.Separator { Layout.fillWidth: true }
 
         // ── page: main ──────────────────────────────────────────────────
         ColumnLayout {
