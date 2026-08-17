@@ -52,7 +52,9 @@ PlasmoidItem {
         if (page === "confirmLoad")
             return loadedModel !== ""
                 ? qsTr("Load '%1'? This unloads '%2' first.").arg(pendingLoadId).arg(loadedModel)
+                ? qsTr("Load '%1'? This unloads '%2' first.", "\n").arg(pendingLoadId).arg(loadedModel)
                 : qsTr("Load '%1'?").arg(pendingLoadId);
+
         return loadedModel !== "" ? loadedModel : qsTr("no model loaded");
     }
     readonly property string messageDetail: {
@@ -91,6 +93,7 @@ PlasmoidItem {
                     ? qsTr("no model loaded")
                     : (status === "loaded" || status === "running"
                         ? qsTr("model resident")
+                        ? qsTr("Model Resident")
                         : qsTr("model %1").arg(status));
             } catch (e) {
                 serviceState = qsTr("unexpected response");
@@ -155,6 +158,7 @@ PlasmoidItem {
     Component.onCompleted: {
         refresh();
         plasmoid.setAction("unload", qsTr("Unload model"), "edit-clear-all");
+        _pollGpuTimer.start();
     }
 
     // context-menu action (convention: action_<name>) — still confirmed in-popup
@@ -170,7 +174,7 @@ PlasmoidItem {
         onTriggered: root.refresh()
     }
 
-    Plasmoid.icon: "cpu"
+    Plasmoid.icon: "app://com.akram.llamaswap/llama-swap.png"
 
     // ALWAYS ActiveStatus — control surface, not status indicator (see header)
     Plasmoid.status: PlasmaCore.Types.ActiveStatus
@@ -187,7 +191,7 @@ PlasmoidItem {
         RowLayout {
             Layout.fillWidth: true
             Kirigami.Icon {
-                source: "cpu"
+                source: "app://com.akram.llamaswap/llama-swap.png"
                 implicitWidth: Kirigami.Units.iconSizes.smallMedium
                 implicitHeight: implicitWidth
             }
@@ -199,6 +203,12 @@ PlasmoidItem {
                 running: root.busy
                 visible: root.busy
             }
+        }
+
+        // ── spacer between icon/title and message ──────────────────────
+        Item {
+            implicitHeight: Kirigami.Units.gridUnit * 1.8
+            Layout.fillWidth: true
         }
 
         // ── message area (borderless; title + detail + description) ─────
