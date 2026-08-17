@@ -1,0 +1,24 @@
+# credentials — never commit (also: they live OUTSIDE this repo, in agent dirs)
+auth.json
+credentials.json
+*.pem
+*.key
+
+# python / kernel
+venv/
+__pycache__/
+*.pyc
+
+# runtime artifacts
+*.bak
+*.bak.*
+node_modules/
+
+# exception: the parked footer version is part of the stack's history
+!extensions/pi/tok-per-sec.footer-version.ts.bak
+
+# agent state (never part of the stack)
+sessions/
+*.jsonl
+*.progress.json
+*.archive.jsonl

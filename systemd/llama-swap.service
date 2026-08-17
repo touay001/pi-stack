@@ -1,0 +1,28 @@
+[Unit]
+Description=llama-swap - OpenAI compatible proxy with automatic model swapping
+After=network.target
+
+[Service]
+Type=simple
+# %h expands to the user's home directory under systemd --user
+ExecStart=/home/akram/.local/bin/llama-swap --config %h/.config/llama-swap/config.yaml --listen 127.0.0.1:8080 --watch-config
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+# Give loaded models time to unload gracefully on stop (llama-swap has a 30s internal budget)
+TimeoutStopSec=40
+# Minimal PATH plus our local bin; llama-server is referenced by absolute path in config
+Environment=PATH=/home/akram/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Ensure llama-server finds its sibling .so files (libggml-cuda.so etc.) in the build dir
+Environment=LD_LIBRARY_PATH=/home/akram/src/llama.cpp/build/bin
+# Pin CUDA device order to PCI bus ID so device indices are stable across reboots
+# (without this, CUDA's default FASTEST_FIRST ordering can swap the two cards, which
+# would silently retarget -mg / -ts in config.yaml). Verified 2026-07-29: with this set,
+# CUDA0 = 5060 Ti (0000:24:00.0), CUDA1 = 4070 Ti SUPER (0000:2d:00.0), matching nvidia-smi.
+Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID
+Environment=CUDA_VISIBLE_DEVICES=0,1
+# HF cache for any -hf streaming (not used now, but harmless to set)
+Environment=LLAMA_CACHE=%h/.cache/llama
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,45 @@
+{
+  "providers": {
+    "llama-swap": {
+      "api": "openai-completions",
+      "apiKey": "llama-swap",
+      "baseUrl": "http://127.0.0.1:8080/v1",
+      "models": [
+        {
+          "_launch": true,
+          "name": "qwen2.5-coder",
+          "contextWindow": 16384,
+          "id": "qwen2.5-coder",
+          "input": [
+            "text"
+          ],
+          "reasoning": false,
+          "maxTokens": 4096
+        },
+        {
+          "_launch": true,
+          "name": "muse-glimmer",
+          "contextWindow": 49152,
+          "maxTokens": 98304,
+          "id": "muse-glimmer",
+          "input": [
+            "text",
+            "image"
+          ],
+          "reasoning": true
+        },
+        {
+          "_launch": true,
+          "name": "ornith1.0-35b-nvfp4",
+          "contextWindow": 32768,
+          "maxTokens": 65536,
+          "id": "ornith1.0-35b-nvfp4",
+          "input": [
+            "text"
+          ],
+          "reasoning": true
+        }
+      ]
+    }
+  }
+}

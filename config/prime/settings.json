@@ -1,0 +1,22 @@
+{
+  "onboardingShown": true,
+  "defaultProvider": "llama-swap",
+  "defaultModel": "ornith1.0-35b-nvfp4",
+  "recentModels": [
+    "llama-swap/ornith1.0-35b-nvfp4",
+    "llama-swap/muse-glimmer",
+    "llama-swap/ornith1.0-35b-ud",
+    "llama-swap/ornith1.0-35b",
+    "llama-swap/qwen3.6-35b-mtp",
+    "llama-swap/qwen3.6-coder-27b",
+    "llama-swap/qwen2.5-coder",
+    "local-llama/qwen3.6-coder-27b",
+    "local-llama/ornith1.0-35b"
+  ],
+  "packages": [],
+  "defaultThinkingLevel": "medium",
+  "compaction": {
+    "reserveTokens": 8192,
+    "keepRecentTokens": 6000
+  }
+}

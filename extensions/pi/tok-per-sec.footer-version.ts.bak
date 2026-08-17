@@ -1,0 +1,250 @@
+/**
+ * Pi extension: tokens-per-second (tok/s) in the footer, inline with token stats.
+ *
+ * Replaces the built-in footer to add a tok/s segment alongside the existing
+ * ↑input ↓output R W CH% $cost context% stats. Tracks generation speed by
+ * measuring wall-clock time between turn_start and message_end, then dividing
+ * usage.output by elapsed seconds.
+ *
+ * Shows:
+ *   ↑in ↓out Rcr Wcw CH% $cost XX.X tok/s (avg YY.Y) ⟳N ctx%/win ▓▓░░ ●  model
+ *
+ * Segments contributed by this file beyond tok/s:
+ *   ⟳N   compaction count — how many times context was folded this session.
+ *        Sits right before the context group it explains. With the
+ *        progress-buffer's deterministic compaction this is the "how many
+ *        times did we page to disk" meter; a tick means archived material is
+ *        now only reachable via the recall tool.
+ *   ●    EOS LED — stopReason of the LAST assistant message on the branch:
+ *        green = clean EOS ("stop"), amber = truncated/aborted ("length"/
+ *        "aborted"), red = error, dim = mid-task ("toolUse") or nothing yet.
+ *        Closes the context group on the left side. Derived in the render
+ *        loop from session entries, so it is correct on resume and branch
+ *        switches without any handler state.
+ *
+ * The gauge is drawn without its own percent label (renderContextGauge
+ * showPercent:false) because the ctx% text beside it already shows the exact
+ * number — previously both displayed e.g. "37.5%".
+ *
+ * Loaded automatically from ~/.pi/agent/extensions/.
+ */
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { renderContextGauge, colorForThreshold } from "./context-gauge";
+
+/** Format token counts for compact display, matching the built-in footer. */
+function formatTokens(count: number): string {
+  if (count < 1000) return count.toString();
+  if (count < 10000) return `${(count / 1000).toFixed(1)}k`;
+  if (count < 1000000) return `${Math.round(count / 1000)}k`;
+  return `${(count / 1000000).toFixed(1)}M`;
+}
+
+export default function tokPerSec(pi: ExtensionAPI): void {
+  let lastTokS = 0;
+  let totalOutputTokens = 0;
+  let totalGenSeconds = 0;
+  let messageCount = 0;
+  let turnStart: number | null = null;
+  let needsFooterRefresh: (() => void) | null = null;
+
+  pi.on("turn_start", () => {
+    turnStart = Date.now();
+  });
+
+  pi.on("message_end", (event, ctx) => {
+    const msg = event.message as AssistantMessage;
+    if (msg?.role !== "assistant") return;
+    // Repaint for every assistant message, including output-less ones (e.g.
+    // stopReason "error") so the EOS LED reflects failures immediately.
+    if (needsFooterRefresh) needsFooterRefresh();
+    const output = msg.usage?.output ?? 0;
+    if (output === 0) return;
+
+    const end = Date.now();
+    const start = turnStart ?? end;
+    const elapsedSec = Math.max(0.001, (end - start) / 1000);
+
+    lastTokS = output / elapsedSec;
+    totalOutputTokens += output;
+    totalGenSeconds += elapsedSec;
+    messageCount += 1;
+    turnStart = end;
+
+    // Trigger a footer re-render so the new value appears immediately.
+    if (needsFooterRefresh) needsFooterRefresh();
+  });
+
+  // Replace the footer with a version that includes tok/s inline.
+  pi.on("session_start", (_event, ctx) => {
+    ctx.ui.setFooter((tui, theme, footerData) => {
+      // Hook into the TUI's render cycle so message_end can trigger refresh.
+      needsFooterRefresh = () => tui.requestRender();
+
+      return {
+        invalidate() {},
+        dispose() {
+          needsFooterRefresh = null;
+        },
+        render(width: number): string[] {
+          // --- Replicate built-in footer stats ---
+          let totalInput = 0,
+            totalOutput = 0,
+            totalCacheRead = 0,
+            totalCacheWrite = 0,
+            totalCost = 0;
+          let latestCacheHitRate: number | undefined;
+          let compactionCount = 0;
+          let lastStopReason: string | undefined;
+
+          for (const entry of ctx.sessionManager.getEntries()) {
+            if (entry.type === "compaction") compactionCount += 1;
+            if (entry.type === "message" && entry.message.role === "assistant") {
+              const m = entry.message as AssistantMessage;
+              // Entries iterate chronologically — keep overwriting to end on
+              // the branch's last assistant stopReason (drives the EOS LED).
+              if (m.stopReason) lastStopReason = m.stopReason;
+              totalInput += m.usage.input;
+              totalOutput += m.usage.output;
+              totalCacheRead += m.usage.cacheRead;
+              totalCacheWrite += m.usage.cacheWrite;
+              totalCost += m.usage.cost.total;
+              const promptTokens =
+                m.usage.input + m.usage.cacheRead + m.usage.cacheWrite;
+              latestCacheHitRate =
+                promptTokens > 0
+                  ? (m.usage.cacheRead / promptTokens) * 100
+                  : undefined;
+            }
+          }
+
+          const statsParts: string[] = [];
+          if (totalInput) statsParts.push(`↑${formatTokens(totalInput)}`);
+          if (totalOutput) statsParts.push(`↓${formatTokens(totalOutput)}`);
+          if (totalCacheRead) statsParts.push(`R${formatTokens(totalCacheRead)}`);
+          if (totalCacheWrite) statsParts.push(`W${formatTokens(totalCacheWrite)}`);
+          if (
+            (totalCacheRead > 0 || totalCacheWrite > 0) &&
+            latestCacheHitRate !== undefined
+          ) {
+            statsParts.push(`CH${latestCacheHitRate.toFixed(1)}%`);
+          }
+          if (totalCost) statsParts.push(`$${totalCost.toFixed(3)}`);
+
+          // --- tok/s segment (the extension's contribution) ---
+          if (lastTokS > 0) {
+            let tokStr = `${lastTokS.toFixed(1)} tok/s`;
+            if (messageCount > 1 && totalGenSeconds > 0) {
+              const avg = totalOutputTokens / totalGenSeconds;
+              tokStr += ` (avg ${avg.toFixed(1)})`;
+            }
+            statsParts.push(theme.fg("dim", tokStr));
+          }
+
+          // --- Compaction count (next to the context stats it explains) ---
+          // Each fold means older material moved behind the recall tool —
+          // knowing how many happened is the paging meter for this session.
+          // Bold + accent (not dim like neighbors): it must be glanceable,
+          // a tick here means "recall now owns everything before this point".
+          if (compactionCount > 0) statsParts.push(theme.fg("accent", theme.bold(`⟳${compactionCount}`)));
+
+          // --- Context usage ---
+          const contextUsage = ctx.getContextUsage();
+          const model: any = (ctx as any).model;
+          const contextWindow =
+            contextUsage?.contextWindow ?? model?.contextWindow ?? 0;
+          const contextPercentValue = contextUsage?.percent ?? 0;
+          const contextPercent =
+            contextUsage?.percent !== null
+              ? contextPercentValue.toFixed(1)
+              : "?";
+          const contextDisplay =
+            contextPercent === "?"
+              ? `?/${formatTokens(contextWindow)}`
+              : `${contextPercent}%/${formatTokens(contextWindow)}`;
+          let contextStr: string;
+          if (contextPercent === "?")
+            contextStr = theme.fg("dim", contextDisplay);
+          else
+            // Match the gauge's bands (0–50 green, 51–75 orange, 76–100 red)
+            // so the text and the bars read as one indicator.
+            contextStr = colorForThreshold(theme, contextPercentValue, contextDisplay);
+          statsParts.push(contextStr);
+
+          // --- Context gauge (10-bar) — contribution from context-gauge.ts ---
+          // A colored progress bar for at-a-glance fullness. showPercent:false
+          // because the contextStr above ("32.5%/16k") already carries the
+          // exact number — the bar alone would duplicate it.
+          // contextUsage was read above; reuse it so we don't call
+          // getContextUsage() twice per render.
+          statsParts.push(renderContextGauge(theme, contextUsage, { showPercent: false }));
+
+          // --- EOS LED (closes the context group on the left side) ---
+          // green = clean EOS, amber = truncated/aborted, red = error,
+          // dim = mid-task (toolUse) or nothing generated yet.
+          const stopLed =
+            lastStopReason === "stop"
+              ? theme.fg("success", "●")
+              : lastStopReason === "error"
+                ? theme.fg("error", "●")
+                : lastStopReason === "length" || lastStopReason === "aborted"
+                  ? theme.fg("warning", "●")
+                  : theme.fg("dim", "●");
+          statsParts.push(stopLed);
+
+          // --- Assemble left side (all dim) ---
+          let statsLeft = theme.fg(
+            "dim",
+            statsParts.filter((p) => !p.includes("\x1b")).join(" ")
+          );
+          // Re-add the colored context string (it has escape codes)
+          // Actually, simpler: join all parts and dim only the plain ones.
+          // The theme.fg("dim", ...) wraps plain parts; colored parts keep their color.
+          statsLeft = statsParts
+            .map((p) => (p.includes("\x1b") ? p : theme.fg("dim", p)))
+            .join(theme.fg("dim", " "));
+
+          // --- Model name on the right ---
+          const modelName = model?.id || "no-model";
+          let rightSide = modelName;
+          if (model?.reasoning) {
+            // NOTE: getThinkingLevel lives on the `pi` API object, not on the
+            // session_start event context (`ctx`). The event context (built by
+            // ExtensionRunner.createContext()) exposes ui/model/sessionManager/etc.
+            // but NOT getThinkingLevel — so `ctx.getThinkingLevel?.()` was always
+            // undefined, falling back to "off" regardless of the real level.
+            const thinkingLevel = pi.getThinkingLevel();
+            rightSide = `${modelName} • Thinking:${thinkingLevel}`;
+          }
+
+          // --- Layout: left + padding + right ---
+          // Strip ANSI codes to measure visible width.
+          const stripAnsi = (s: string) =>
+            s.replace(/\x1b\[[0-9;]*m/g, "");
+          const leftWidth = stripAnsi(statsLeft).length;
+          const rightWidth = stripAnsi(rightSide).length;
+          const minPadding = 2;
+
+          let line: string;
+          if (leftWidth + minPadding + rightWidth <= width) {
+            const padding = " ".repeat(width - leftWidth - rightWidth);
+            line = statsLeft + padding + theme.fg("dim", rightSide);
+          } else {
+            const availForRight = width - leftWidth - minPadding;
+            if (availForRight > 0) {
+              const truncRight = stripAnsi(rightSide).slice(0, availForRight);
+              const padding = " ".repeat(
+                Math.max(0, width - leftWidth - truncRight.length)
+              );
+              line = statsLeft + padding + theme.fg("dim", truncRight);
+            } else {
+              line = statsLeft;
+            }
+          }
+
+          return [line];
+        },
+      };
+    });
+  });
+}

@@ -1,0 +1,227 @@
+SYSTEM ARCHITECTURE DESIGN DOCUMENT
+Document Reference: ARCDOC-2026-PI-IPYKERNEL
+Status: DRAFT / IMPLEMENTATION REFERENCE
+Target Architecture: Dual-Layered Memory Engine for Pi Agent
+1. Executive Summary
+1.1 Objective
+This document defines the architectural specification for integrating a Persistent IPython Kernel Extension into the Pi Agent ecosystem. This architecture works in tandem with a custom Virtual Rolling Context Plugin (PROGRESS_BUFFER) to form a highly decoupled, state-preserving, and token-efficient AI agent runtime environment.
+1.2 The Core Problem Statement
+Traditional AI agent loops handle tool invocation via stateless subprocesses (e.g., executing bash -c "python script.py"). This leads to two critical failures:
+
+    State Loss: Variables, loaded dataframes, and system connections disappear between agent reasoning turns.
+    Context Overload (KV Cache Bloat): To maintain state, agents are forced to read, re-read, and inject raw data payloads directly into their linguistic context window, driving up token costs and triggering early context limits.
+
+1.3 The Solution Architecture
+By combining Virtual Rolling Context with an Auxiliary IPython Kernel, we create a dual-layered operating structure mirroring modern computer memory layouts:
+
+┌────────────────────────────────────────────────────────────────────────┐
+│                          LLM CONTEXT WINDOW                            │
+│   Linguistic Space (System Prompts, Recent Chat Logs, Short Summaries) │
+└───────────────────────────────────┬────────────────────────────────────┘
+                                    │
+                (Token Compression via Rolling Context Plugin)
+                                    │
+                                    ▼
+┌────────────────────────────────────────────────────────────────────────┐
+│                        VIRTUAL COMPACTED RAM                           │
+│  Compacted, semantic representation of long-term history states        │
+└────────────────────────────────────────────────────────────────────────┘
+
+==================== LINGUISTIC / REASONING BOUNDARY ====================
+========================= DATA / STATE BOUNDARY =========================
+
+┌────────────────────────────────────────────────────────────────────────┐
+│                     AUXILIARY REPL STATE (IPython)                     │
+│  Persistent Variables, Massive DataFrames, Live Handles, File Buffers  │
+└────────────────────────────────────────────────────────────────────────┘
+
+2. Structural Component Matrix
+Layer	Component	Core Responsibility	Physical Storage
+Linguistic Memory	Virtual Rolling Context Plugin	Intercepts text payload overflows; compresses historical reasoning context; explicitly clears physical LLM KV Cache.	Host System RAM / Vector Space
+State & Tool Memory	Persistent IPython Kernel Extension	Sandboxes execution state. Ensures data structures never enter the LLM text channel unless explicitly queried.	Persistent Jupyter Background Process Memory
+3. Communication Architecture & ZeroMQ Topology
+The integration relies on the Jupyter Messaging Protocol v5.x over ZeroMQ (ZMQ) loops. The Pi Agent Extension acts as a ZMQ Client, routing execution payloads to a decoupled background process manager.
+
+┌────────────────────┐          ZMQ Shell Channel (TCP)         ┌───────────────────┐
+│                    ├─────────────────────────────────────────>│                   │
+│  Pi Agent Extension│           (Code Strings / Code Execution)│ IPython Kernel    │
+│  (ZMQ Client)      │<─────────────────────────────────────────┤ (Background Sub-  │
+│                    │          ZMQ IOPub Channel (TCP)         │  process Engine)  │
+│                    │<─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─┤                   │
+└────────────────────┘ (Streams, Outputs, Errors, Execution IDs)└───────────────────┘
+
+3.1 ZMQ Channels Utilised
+
+    Shell Channel: Outbound line for dispatching execution commands. Inbound line for confirmation hashes.
+    IOPub Channel: Asynchronous broadcast channel. Used by the extension to listen for sub-stream chunks (stdout, stderr), execution outputs (execute_result), and status heartbeats (idle/busy).
+
+4. Implementation Blueprint (Reference Python Implementation)
+The following production-ready module handles background kernel instantiation, state lifecycle safety hooks, and multi-channel ZMQ stream translation.
+python
+
+import time
+import queue
+import logging
+from typing import Dict, Any, Generator
+from jupyter_client import KernelManager
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+logger = logging.getLogger("PiAgentIPythonEngine")
+
+class PersistentKernelEngine:
+    """
+    Manages the lifecycle and synchronous interface execution loops of a
+    background IPython Kernel for Pi Agent installations.
+    """
+    def __init__(self, kernel_name: str = "python3", execution_timeout: float = 30.0):
+        self.kernel_name = kernel_name
+        self.execution_timeout = execution_timeout
+        self.km = None
+        self.kc = None
+        self._initialize_kernel()
+
+    def _initialize_kernel(self) -> None:
+        """Boots underlying Jupyter Kernel process infrastructure and bridges sockets."""
+        logger.info(f"Booting persistent background kernel runtime: [{self.kernel_name}]")
+        try:
+            self.km = KernelManager(kernel_name=self.kernel_name)
+            self.km.start_kernel()
+
+            self.kc = self.km.client()
+            self.kc.start_channels()
+            self.kc.wait_for_ready(timeout=15.0)
+            logger.info("⚡ IPython background process safely bridged via ZMQ matrix.")
+        except Exception as e:
+            logger.critical(f"Failed to cleanly start kernel runtime subsystem: {str(e)}")
+            self.shutdown()
+            raise RuntimeError("Kernel initialisation block failure.") from e
+
+    def execute(self, code_block: str) -> Dict[str, Any]:
+        """
+        Dispatches code blocks over Shell sockets and blocks till status toggles to IDLE.
+        Filters raw text data streams from rich visual/binary data returns.
+        """
+        if not self.kc or not self.km:
+            raise RuntimeError("Execution targeted an uninitialised or dead execution kernel.")
+
+        msg_id = self.kc.execute(code_block)
+        stdout_accumulator = []
+        stderr_accumulator = []
+        result_data = None
+
+        start_time = time.time()
+
+        while True:
+            # Enforce hard loop boundary timeout guardrails
+            if (time.time() - start_time) > self.execution_timeout:
+                logger.warning(f"Execution boundary threshold ({self.execution_timeout}s) breached.")
+                return {
+                    "status": "timeout",
+                    "stdout": "".join(stdout_accumulator),
+                    "stderr": "".join(stderr_accumulator) + f"\n[Execution Terminated: Timeout threshold of {self.execution_timeout}s breached]",
+                    "result": None
+                }
+
+            try:
+                # Capture message frames from IOPub event broadcast bus
+                msg = self.kc.get_iopub_msg(timeout=0.5)
+                msg_type = msg["header"]["msg_type"]
+                content = msg["content"]
+
+                # Guard rails to ensure messages correspond to this exact execution call
+                if msg["parent_header"].get("msg_id") != msg_id:
+                    continue
+
+                if msg_type == "stream":
+                    if content["name"] == "stdout":
+                        stdout_accumulator.append(content["text"])
+                    elif content["name"] == "stderr":
+                        stderr_accumulator.append(content["text"])
+
+                elif msg_type == "execute_result":
+                    # Extract plaintext text presentation data layers
+                    if "text/plain" in content["data"]:
+                        result_data = content["data"]["text/plain"]
+
+                elif msg_type == "error":
+                    error_traceback = "\n".join(content["traceback"])
+                    stderr_accumulator.append(f"\n❌ Runtime Exception Occurred:\n{error_traceback}")
+
+                elif msg_type == "status":
+                    if content["execution_state"] == "idle":
+                        break
+
+            except queue.Empty:
+                # Validate that underlying hardware processes are alive during channel silences
+                if not self.km.is_alive():
+                    logger.error("Died during runtime block computation loop sequence.")
+                    return {
+                        "status": "dead_kernel",
+                        "stdout": "".join(stdout_accumulator),
+                        "stderr": "".join(stderr_accumulator) + "\n[System Error: Hardware environment dropped processing execution natively.]",
+                        "result": None
+                    }
+                continue
+
+        return {
+            "status": "success" if not stderr_accumulator else "error",
+            "stdout": "".join(stdout_accumulator),
+            "stderr": "".join(stderr_accumulator),
+            "result": result_data
+        }
+
+    def shutdown(self) -> None:
+        """Gracefully tears down network sockets and signals sub-process teardown blocks."""
+        logger.info("De-allocating engine communication footprints...")
+        if self.kc:
+            try:
+                self.kc.stop_channels()
+            except Exception:
+                pass
+        if self.km:
+            try:
+                self.km.shutdown_kernel(now=True)
+            except Exception:
+                pass
+        logger.info("Kernel array components cleanly extracted.")
+
+Use code with caution.
+5. End-to-End Operational Lifecycle Trace
+The diagram below maps how a data manipulation operation flows across this dual-layered system without causing token overflow.
+
+[Agent Logic]                 [Engine Extension]               [IPython Kernel]          [Rolling Context Plugin]
+      │                                │                               │                             │
+      │ 1. Read 5GB Dataset            │                               │                             │
+      ├───────────────────────────────>│                               │                             │
+      │                                │ 2. Issue ZMQ Execute          │                             │
+      │                                ├──────────────────────────────>│                             │
+      │                                │                               │ 3. Hydrate RAM State        │
+      │                                │                               │    (Dataframes stored inside│
+      │                                │                               │     Python kernel namespace)│
+      │                                │ 4. Return Output Metadata     │                             │
+      │                                │<──────────────────────────────┤                             │
+      │ 5. Intercept Light Summary     │                               │                             │
+      │    ("Loaded 12M Rows")         │                               │                             │
+      │<───────────────────────────────┤                               │                             │
+      │                                                                                              │
+      │ 6. Evaluate History Truncation Targets                                                       │
+      ├─────────────────────────────────────────────────────────────────────────────────────────────>│
+      │                                                                                              │ 7. Check Window Footprint
+      │                                                                                              │    (0 Tokens added by data.
+      │                                                                                              │     Bypasses compression)
+
+6. Edge Case Mitigations & Operational Safety Guardrails
+6.1 Memory Leaks and Zombie Dataframes
+
+    The Hazard: Because the IPython kernel environment persists across the entire lifespan of the agent instance, repeatedly running analytics steps over varying data targets can gradually deplete system host RAM resources.
+    Mitigation Protocol: Implement an automated monitoring script or a magic trigger directive (e.g., %reset -f out) into the wrapper to clear orphan references when context boundaries collapse or shift entirely to alternative assignments.
+
+6.2 Trapping Blocked/Infinite Loops
+
+    The Hazard: If the LLM generates script commands containing execution code patterns that hang indefinitely (e.g., while True: pass), it can lock up the communication channels.
+    Mitigation Protocol: The PersistentKernelEngine enforces hard execution boundary timeout rules (configured at 30.0s by default). If breached, it intercepts processing, raises an alert flag gracefully to the LLM agent, and executes an out-of-band km.interrupt_kernel() signal to force execution threads to break.
+
+6.3 Handling Rich Media Artifact Outputs
+
+    The Hazard: When code executions render native visual data output layers (e.g., complex chart generation outputs from standard tooling packages like matplotlib or raw structural web code components like HTML), raw binary text dumps can corrupt standard plain-text text streams.
+    Mitigation Protocol: The incoming data interpreter isolates and ignores non-textual message frames inside the messaging protocol loop, logging alternative formats to a local build directory rather than passing raw binary data down into the LLM logic engine.

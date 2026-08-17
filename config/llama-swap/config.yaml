@@ -1,0 +1,115 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/mostlygeek/llama-swap/refs/heads/main/config-schema.json
+# llama-swap configuration — migrated from Ollama Modelfiles
+# Model name (the map key) is what you send in the OpenAI "model" field.
+# The `cmd:` block IS your Modelfile equivalent — every line is a llama-server flag.
+# Docs: https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md
+#
+# GOTCHA: in a multi-line `cmd:` block, llama-swap joins lines with spaces.
+# So `--flash-attn` MUST be written `--flash-attn on` (explicit value), or the
+# parser treats the next flag as its value and fails.
+#
+# SYSTEM PROMPTS: in the OpenAI API model, the system prompt is sent by the
+# client (pi) in the messages array, NOT baked into the server. So the old
+# Modelfile SYSTEM is handled client-side. See system-gpt-oss.txt for reference.
+
+# --- global settings ---
+healthCheckTimeout: 300      # seconds to wait for a model to report healthy
+globalTTL: 300               # auto-unload after 5 min idle -> frees VRAM
+unloadTimeout: 15            # graceful shutdown window before SIGKILL
+startPort: 5800              # ${PORT} starts here and increments per model
+logLevel: info
+
+models:
+
+  ###################################################################
+  #
+  #
+  ###################################################################
+  "qwen2.5-coder":
+    cmd: |
+      /home/akram/.config/llama.cpp-b10331/build/bin/llama-server --port ${PORT}
+      -m /home/akram/models/Qwen2.5/qwen2.5-coder-3b-instruct-q4_k_m.gguf
+      -ngl 99
+      -sm none -mg 1
+      -b 512
+      -ub 512
+      -n 1024
+      --ctx-size 32768
+      --flash-attn on
+      --jinja
+      --temp 0.3 --top-p 0.95 --min-p 0.05 --repeat-penalty 1.1
+    env:
+      - "LD_LIBRARY_PATH=/home/akram/.config/llama.cpp-b10331/build/bin"
+    health_check_timeout: 45
+    aliases: ["qwen2.5-coder"]
+
+  #####################################################################
+  #
+  #
+  #####################################################################
+  "muse-glimmer":
+    ttl: 3600              # override globalTTL (300): longer idle window — muse-glimmer reloads are expensive
+    cmd: |
+      env CUDA_VISIBLE_DEVICES=0,1 /home/akram/.config/llama.cpp-0b1bad1/build/bin/llama-server --port ${PORT}
+      -m /home/akram/models/Muse-Glimmer-30B-GGUF/muse-glimmer-30B-kquant-17gb.gguf
+      #--draft  /home/akram/models/Muse-Glimmer-30B-GGUF/dflash-kquant.gguf
+      --mmproj /home/akram/models/Muse-Glimmer-30B-GGUF/mmproj-kquant.gguf
+      -sm layer
+      -c 98304
+      -n 98304
+      -t 20
+      --flash-attn on
+      --tensor-split 0.25,0.75
+      --n-cpu-moe 0
+      --cache-type-k q8_0
+      --cache-type-v q5_0
+      --batch-size 1024
+      --ubatch-size 512
+      --context-shift
+      --jinja
+      --temp 1.0 --top-p 0.95 --min-p 0.05
+      --repeat-last-n 1024
+      --repeat-penalty 1.15
+    env:
+      - "LD_LIBRARY_PATH=/home/akram/.config/llama.cpp-0b1bad1/build/bin"
+    aliases: ["muse-glimmer"]
+
+
+  #####################################################################
+  #
+  #
+  #####################################################################
+  "ornith1.0-35b-nvfp4":
+    ttl: 3600              # override globalTTL (300): longer idle window — ornith reloads are expensive
+    # UUID pin (immune to CUDA_DEVICE_ORDER): 5060 Ti first (Blackwell = native NVFP4), then 4070 Ti SUPER.
+    # --tensor-split 0.65,0.35 => 65% of layers land on the 5060 Ti regardless of launch environment.
+    cmd: |
+      env CUDA_VISIBLE_DEVICES=GPU-3ed2d403-b69d-5b27-29ae-66fafa9ce115,GPU-f5be1d06-a629-256e-1e9f-c1d3e3264be8 /home/akram/.config/llama.cpp-0b1bad1/build/bin/llama-server --port ${PORT}
+      -m /home/akram/models/Ornith-1.0-GGUF/ornith-1.0-35b-NVFP4-MTP.gguf
+
+      -sm layer
+      -c 65536
+      -n 65536
+      -t 20
+      --tensor-split 0.67,0.33
+      --spec-type draft-mtp
+      --spec-draft-n-max 2
+      --cache-type-k q8_0
+      --cache-type-v q5_0
+      --spec-ngram-mod-n-match 4
+      --spec-ngram-mod-n-min 2
+      --spec-ngram-mod-n-max 4
+      --reasoning-budget 2048
+      --reasoning-budget-message "I have thought enough. Let me give my answer now."
+      --n-cpu-moe 0
+      --batch-size  1024
+      --ubatch-size 512
+      --context-shift
+      --jinja
+      --temp 0.5 --top-p 0.95 --min-p 0.01
+      --repeat-last-n 1024
+      --repeat-penalty 1.15
+    env:
+      - "LD_LIBRARY_PATH=/home/akram/.config/llama.cpp-0b1bad1/build/bin"
+    aliases: ["ornith1.0-35b-nvfp4"]
+

@@ -1,0 +1,24 @@
+{
+  "defaultModel": "ornith1.0-35b-nvfp4",
+  "defaultProvider": "llama-swap",
+  "defaultThinkingLevel": "medium",
+  "hideThinkingBlock": false,
+  "lastChangelogVersion": "0.84.2",
+  "default_tools": [
+    "grep",
+    "find",
+    "view_file",
+    "read_line"
+  ],
+  "yolo_mode": true,
+  "packages": [
+    "npm:@ollama/pi-web-search",
+    "npm:pi-claude-plugins"
+  ],
+  "quietStartup": false,
+  "theme": "dark",
+  "compaction": {
+    "reserveTokens": 8192,
+    "keepRecentTokens": 6000
+  }
+}
