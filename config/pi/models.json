@@ -38,6 +38,17 @@
             "text"
           ],
           "reasoning": true
+        },
+        {
+          "_launch": true,
+          "name": "ornith1.0-35b-nvfp4-nospec",
+          "contextWindow": 32768,
+          "maxTokens": 65536,
+          "id": "ornith1.0-35b-nvfp4-nospec",
+          "input": [
+            "text"
+          ],
+          "reasoning": true
         }
       ]
     }

@@ -12,15 +12,20 @@ pi_ver() { node -p "require('/home/akram/.local/lib/node_modules/@earendil-works
 prime_ver() { node -p "require('/usr/local/lib/node_modules/prime-agent/package.json').version" 2>/dev/null || echo "not installed"; }
 
 # llama-server: shared libs live next to the binary in llama.cpp build trees.
-LS=$(grep -oE "/[^ \"']*llama-server" "$REPO/config/llama-swap/config.yaml" | head -1 || true)
+# NOTE: configs may reference MULTIPLE builds (e.g. different models pinned to
+# different build dirs) — list every distinct one.
 ls_version() {
-  if [ -n "$LS" ] && [ -x "$LS" ]; then
-    LSDIR="$(dirname "$LS")"
-    (LD_LIBRARY_PATH="$LSDIR:$LSDIR/../lib:$LSDIR/../../lib" "$LS" --version 2>&1 | head -2) || true
-    echo "binary: $LS"
-  else
-    echo "llama-server binary not found in config (path: ${LS:-?})"
-  fi
+  local seen=""
+  while IFS= read -r LS; do
+    case "$seen" in *"$LS"*) continue ;; esac
+    seen="$seen $LS"
+    if [ -x "$LS" ]; then
+      LSDIR="$(dirname "$LS")"
+      echo "--- $LS"
+      (LD_LIBRARY_PATH="$LSDIR:$LSDIR/../lib:$LSDIR/../../lib" "$LS" --version 2>&1 | head -2) || true
+    fi
+  done < <(grep -oE "/[^ \"']*llama-server" "$REPO/config/llama-swap/config.yaml" | sort -u)
+  [ -n "$seen" ] || echo "no llama-server binaries referenced in config"
 }
 
 {

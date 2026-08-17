@@ -14,7 +14,7 @@
 
 # --- global settings ---
 healthCheckTimeout: 300      # seconds to wait for a model to report healthy
-globalTTL: 300               # auto-unload after 5 min idle -> frees VRAM
+globalTTL: 3600              # was 300: idle-unload -> reload re-init triggers MTP-spec CUDA crash; stay warm
 unloadTimeout: 15            # graceful shutdown window before SIGKILL
 startPort: 5800              # ${PORT} starts here and increments per model
 logLevel: info
@@ -113,3 +113,33 @@ models:
       - "LD_LIBRARY_PATH=/home/akram/.config/llama.cpp-0b1bad1/build/bin"
     aliases: ["ornith1.0-35b-nvfp4"]
 
+
+  "ornith1.0-35b-nvfp4-nospec":
+    ttl: 3600
+    # Identical weights/tuning to ornith1.0-35b-nvfp4 but WITHOUT MTP speculative
+    # decoding: the draft-mtp path (common_speculative_impl_draft_mtp -> CUDA
+    # sync) is the one that aborts after idle-reload cycles. Use this model id
+    # when stability matters more than the speculative speedup.
+    cmd: |
+      env CUDA_VISIBLE_DEVICES=GPU-3ed2d403-b69d-5b27-29ae-66fafa9ce115,GPU-f5be1d06-a629-256e-1e9f-c1d3e3264be8 /home/akram/.config/llama.cpp-0b1bad1/build/bin/llama-server --port ${PORT}
+      -m /home/akram/models/Ornith-1.0-GGUF/ornith-1.0-35b-NVFP4-MTP.gguf
+      -sm layer
+      -c 65536
+      -n 65536
+      -t 20
+      --tensor-split 0.67,0.33
+      --cache-type-k q8_0
+      --cache-type-v q5_0
+      --reasoning-budget 2048
+      --reasoning-budget-message "I have thought enough. Let me give my answer now."
+      --n-cpu-moe 0
+      --batch-size  1024
+      --ubatch-size 512
+      --context-shift
+      --jinja
+      --temp 0.5 --top-p 0.95 --min-p 0.01
+      --repeat-last-n 1024
+      --repeat-penalty 1.15
+    env:
+      - "LD_LIBRARY_PATH=/home/akram/.config/llama.cpp-0b1bad1/build/bin"
+    aliases: ["ornith1.0-35b-nvfp4-nospec"]

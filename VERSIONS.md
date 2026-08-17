@@ -2,7 +2,7 @@
 
 _Regenerate after any upgrade: `./scripts/collect-versions.sh`_
 
-Captured: 2026-08-17T14:11:27+10:00
+Captured: 2026-08-17T18:15:40+10:00
 
 ## Host
 | Component | Version |
@@ -60,13 +60,17 @@ wcwidth==0.8.2
 qwen2.5-coder              qwen2.5-coder-3b-instruct-q4_k_m.gguf                -c 32768  fa
 muse-glimmer               muse-glimmer-30B-kquant-17gb.gguf                    -c 98304  fa
 ornith1.0-35b-nvfp4        ornith-1.0-35b-NVFP4-MTP.gguf                        -c 65536  nofa
+ornith1.0-35b-nvfp4-nospec ornith-1.0-35b-NVFP4-MTP.gguf                        -c 65536  nofa
 ```
 
 ## llama-server build
 ```
+--- /home/akram/.config/llama.cpp-0b1bad1/build/bin/llama-server
+version: 1 (0b1bad1)
+built with GNU 16.1.1 for Linux x86_64
+--- /home/akram/.config/llama.cpp-b10331/build/bin/llama-server
 version: 0 (unknown)
 built with GNU 16.1.1 for Linux x86_64
-binary: /home/akram/.config/llama.cpp-b10331/build/bin/llama-server
 ```
 
 ## pi-side critical config (from config/, verified working values)
@@ -77,3 +81,4 @@ binary: /home/akram/.config/llama.cpp-b10331/build/bin/llama-server
 | contextWindow · qwen2.5-coder | 16384 (maxTokens 4096) | 16384 (maxTokens 4096) |
 | contextWindow · muse-glimmer | 49152 (maxTokens 98304) | 49152 (maxTokens 98304) |
 | contextWindow · ornith1.0-35b-nvfp4 | 32768 (maxTokens 65536) | 32768 (maxTokens 65536) |
+| contextWindow · ornith1.0-35b-nvfp4-nospec | 32768 (maxTokens 65536) | 32768 (maxTokens 65536) |
