@@ -159,8 +159,6 @@ PlasmoidItem {
         ? PlasmaCore.Types.ActiveStatus
         : PlasmaCore.Types.PassiveStatus
 
-    Plasmoid.toolTipMainText: loadedModel !== "" ? loadedModel : "llama-swap idle"
-    Plasmoid.toolTipSubText: serviceState
 
     // ── popup ───────────────────────────────────────────────────────────
     fullRepresentation: ColumnLayout {
