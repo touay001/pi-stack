@@ -3,21 +3,19 @@
  *
  * Behaviour (user spec):
  *   • Clicking any option minimises the widget back into the system tray.
- *   • Two actions:
- *       – Unload: unloads the resident model and frees VRAM (GET /unload)
- *       – Load …: lists loadable models; selecting one loads it
- *         (POST /v1/chat/completions with max_tokens 1 — llama-swap has no
- *          dedicated load endpoint, a 1-token request IS the loader; the
- *          model then stays resident because globalTTL is 0)
- *   • EVERY action requires confirmation. Cancel performs NO action against
- *     llama-swap and minimises the widget.
+ *   • Two actions: Unload (frees VRAM) and Load … (list → select → load via
+ *     a 1-token chat completion; llama-swap has no load endpoint).
+ *   • EVERY action requires confirmation; Cancel is a strict no-op.
+ *     Confirm and Cancel both minimise the widget.
  *
- * Structure: one popup with a small page state machine (main / confirm /
- * model list / confirm) instead of Dialog objects — dialogs are fragile
- * inside tray applets, and a page swap gives the same confirmation UX.
+ * Look & feel (user spec): one message area above the buttons; ALL buttons
+ * (Load / Unload / Confirm / Cancel) share the same flat gray style via the
+ * inline FlatGrayButton component — theme-aware gray, no border, subtle
+ * hover/press shading.
  *
- * Polls /v1/models every 5 s; any status other than "unloaded" counts as
- * resident (llama-swap reports "loaded" for a ready model).
+ * Polls /v1/models every 5 s; llama-swap reports "loaded" for a ready model.
+ * ALWAYS ActiveStatus: a control surface must sit predictably in the tray
+ * row, not jump to the hidden-icons popup when idle.
  */
 
 import QtQuick
@@ -27,6 +25,43 @@ import QtQuick.Controls as QQC2
 import org.kde.plasma.core as PlasmaCore
 import org.kde.plasma.plasmoid
 import org.kde.kirigami as Kirigami
+
+// Flat gray button — the widget's single button style.
+component FlatGrayButton : QQC2.Button {
+    id: btn
+    readonly property color flatColor: Kirigami.Theme.alternateBackgroundColor
+    implicitHeight: Kirigami.Units.gridUnit * 1.7
+    Layout.fillWidth: true
+    font.pixelSize: Kirigami.Units.gridUnit * 0.8
+    spacing: Kirigami.Units.smallSpacing
+    opacity: enabled ? 1.0 : 0.4
+    background: Rectangle {
+        radius: Kirigami.Units.smallSpacing
+        border.width: 0
+        color: !btn.enabled ? btn.flatColor
+            : btn.pressed ? Qt.darker(btn.flatColor, 1.25)
+            : btn.hovered ? Qt.lighter(btn.flatColor, 1.18)
+            : btn.flatColor
+        Behavior on color { ColorAnimation { duration: 100 } }
+    }
+    contentItem: RowLayout {
+        spacing: btn.spacing
+        Kirigami.Icon {
+            visible: !!btn.icon.name
+            source: btn.icon.name
+            implicitWidth: Kirigami.Units.iconSizes.small
+            implicitHeight: implicitWidth
+        }
+        QQC2.Label {
+            text: btn.text
+            font: btn.font
+            color: Kirigami.Theme.textColor
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+            Layout.fillWidth: true
+        }
+    }
+}
 
 PlasmoidItem {
     id: root
@@ -44,6 +79,26 @@ PlasmoidItem {
     // popup page machine: "main" | "confirmUnload" | "loadModel" | "confirmLoad"
     property string page: "main"
     property string pendingLoadId: ""
+
+    // message area text (per page)
+    readonly property string messageTitle: {
+        if (page === "confirmUnload")
+            return qsTr("Unload '%1' and free VRAM?").arg(loadedModel);
+        if (page === "loadModel")
+            return qsTr("Select a model to load:");
+        if (page === "confirmLoad")
+            return loadedModel !== ""
+                ? qsTr("Load '%1'? This unloads '%2' first.").arg(pendingLoadId).arg(loadedModel)
+                : qsTr("Load '%1'?").arg(pendingLoadId);
+        return loadedModel !== "" ? loadedModel : qsTr("no model loaded");
+    }
+    readonly property string messageDetail: {
+        if (page !== "main")
+            return "";
+        return loadedModel !== "" && modelStatus && modelStatus !== "loaded" && modelStatus !== "running"
+            ? modelStatus
+            : serviceState;
+    }
 
     // ── data ────────────────────────────────────────────────────────────
     function refresh() {
@@ -154,32 +209,26 @@ PlasmoidItem {
 
     Plasmoid.icon: "cpu"
 
-    // ALWAYS ActiveStatus: this is a control surface, not a passive status
-    // indicator — status-driven visibility made the icon jump between the
-    // tray row and the hidden-icons ("^") popup whenever no model was
-    // resident, which read as "the widget disappearing". Override per-entry
-    // ("Always shown / Always hidden / Shown when relevant") still possible
-    // from the tray entry's own config.
+    // ALWAYS ActiveStatus — control surface, not status indicator (see header)
     Plasmoid.status: PlasmaCore.Types.ActiveStatus
 
-
-    // ── popup ───────────────────────────────────────────────────────────
+    // ── popup: header / MESSAGE AREA / (model list) / BUTTON ROW ────────
     fullRepresentation: ColumnLayout {
         id: popup
         Layout.minimumWidth: Kirigami.Units.gridUnit * 20
-        Layout.minimumHeight: Kirigami.Units.gridUnit * 9
+        Layout.minimumHeight: Kirigami.Units.gridUnit * 8
         Layout.margins: Kirigami.Units.smallSpacing
         spacing: Kirigami.Units.smallSpacing
 
-        // header (always visible)
+        // header
         RowLayout {
             Layout.fillWidth: true
             Kirigami.Icon {
                 source: "cpu"
-                implicitWidth: Kirigami.Units.iconSizes.medium
-                implicitHeight: Kirigami.Units.iconSizes.medium
+                implicitWidth: Kirigami.Units.iconSizes.smallMedium
+                implicitHeight: implicitWidth
             }
-            Kirigami.Heading { text: "llama-swap"; level: 3 }
+            Kirigami.Heading { text: "llama-swap"; level: 4 }
             Item { Layout.fillWidth: true }
             QQC2.BusyIndicator {
                 implicitWidth: Kirigami.Units.iconSizes.smallMedium
@@ -189,40 +238,89 @@ PlasmoidItem {
             }
         }
 
-        QQC2.Label {
-            text: root.loadedModel !== ""
-                ? root.loadedModel + (root.modelStatus && root.modelStatus !== "loaded" && root.modelStatus !== "running" ? "  (" + root.modelStatus + ")" : "")
-                : qsTr("no model loaded")
-            font.bold: root.loadedModel !== ""
-            elide: Text.ElideMiddle
+        // ── message area (always above the buttons) ─────────────────────
+        Rectangle {
             Layout.fillWidth: true
+            implicitHeight: messageCol.implicitHeight + Kirigami.Units.largeSpacing * 2
+            radius: Kirigami.Units.smallSpacing
+            color: Kirigami.Theme.backgroundColor
+
+            ColumnLayout {
+                id: messageCol
+                anchors.fill: parent
+                anchors.margins: Kirigami.Units.largeSpacing
+                spacing: 0
+
+                QQC2.Label {
+                    text: root.messageTitle
+                    font.bold: true
+                    font.pixelSize: Kirigami.Units.gridUnit * 0.85
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+                QQC2.Label {
+                    visible: text !== ""
+                    text: root.messageDetail
+                    color: Kirigami.Theme.disabledTextColor
+                    font.pixelSize: Kirigami.Units.gridUnit * 0.75
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+            }
         }
 
-        QQC2.Label {
-            text: root.serviceState
-            color: Kirigami.Theme.disabledTextColor
-            elide: Text.ElideRight
+        // ── model list (Load page only) ─────────────────────────────────
+        ListView {
+            visible: root.page === "loadModel"
             Layout.fillWidth: true
+            Layout.fillHeight: true
+            Layout.minimumHeight: Kirigami.Units.gridUnit * 6
+            clip: true
+            model: root.allModelIds
+            delegate: QQC2.ItemDelegate {
+                width: ListView.view.width
+                highlighted: root.loadedModel === modelData
+                contentItem: RowLayout {
+                    Kirigami.Icon {
+                        source: root.loadedModel === modelData ? "object-locked" : "package-install"
+                        implicitWidth: Kirigami.Units.iconSizes.small
+                        implicitHeight: implicitWidth
+                    }
+                    QQC2.Label {
+                        text: modelData
+                        elide: Text.ElideMiddle
+                        Layout.fillWidth: true
+                    }
+                }
+                onClicked: {
+                    root.pendingLoadId = modelData;
+                    root.page = "confirmLoad";
+                }
+            }
+            QQC2.BusyIndicator {
+                anchors.centerIn: parent
+                running: root.allModelIds.length === 0
+                visible: running
+            }
         }
 
-        Kirigami.Separator { Layout.fillWidth: true }
+        Item { Layout.fillHeight: visible; visible: root.page !== "loadModel" }
 
-        // ── page: main ──────────────────────────────────────────────────
-        ColumnLayout {
-            visible: root.page === "main"
+        // ── button row (flat gray, same style everywhere) ───────────────
+        RowLayout {
             Layout.fillWidth: true
             spacing: Kirigami.Units.smallSpacing
 
-            QQC2.Button {
-                Layout.fillWidth: true
+            // main page: [Unload] [Load …]
+            FlatGrayButton {
+                visible: root.page === "main"
                 icon.name: "edit-clear-all"
                 text: qsTr("Unload")
                 enabled: root.loadedModel !== "" && !root.busy
                 onClicked: root.page = "confirmUnload"
             }
-
-            QQC2.Button {
-                Layout.fillWidth: true
+            FlatGrayButton {
+                visible: root.page === "main"
                 icon.name: "list-add"
                 text: qsTr("Load …")
                 enabled: !root.busy
@@ -231,117 +329,34 @@ PlasmoidItem {
                     root.page = "loadModel";
                 }
             }
-        }
 
-        // ── page: confirmUnload ─────────────────────────────────────────
-        ColumnLayout {
-            visible: root.page === "confirmUnload"
-            Layout.fillWidth: true
-            spacing: Kirigami.Units.smallSpacing
-
-            QQC2.Label {
-                text: qsTr("Unload '%1' and free VRAM?").arg(root.loadedModel)
-                wrapMode: Text.WordWrap
-                Layout.fillWidth: true
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                QQC2.Button {
-                    Layout.fillWidth: true
-                    text: qsTr("Confirm")
-                    icon.name: "dialog-ok-apply"
-                    onClicked: root.confirmedUnload()
-                }
-                QQC2.Button {
-                    Layout.fillWidth: true
-                    text: qsTr("Cancel")
-                    icon.name: "dialog-cancel"
-                    onClicked: root.minimizeToTray()
-                }
-            }
-        }
-
-        // ── page: loadModel (list) ──────────────────────────────────────
-        ColumnLayout {
-            visible: root.page === "loadModel"
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            spacing: Kirigami.Units.smallSpacing
-
-            QQC2.Label {
-                text: qsTr("Select a model to load:")
-                color: Kirigami.Theme.disabledTextColor
-            }
-
-            ListView {
-                id: modelList
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                clip: true
-                model: root.allModelIds
-                delegate: QQC2.ItemDelegate {
-                    width: modelList.width
-                    highlighted: root.loadedModel === modelData
-                    contentItem: RowLayout {
-                        Kirigami.Icon {
-                            source: root.loadedModel === modelData ? "object-locked" : "package-install"
-                            implicitWidth: Kirigami.Units.iconSizes.small
-                            implicitHeight: implicitWidth
-                        }
-                        QQC2.Label {
-                            text: modelData
-                            elide: Text.ElideMiddle
-                            Layout.fillWidth: true
-                        }
-                    }
-                    onClicked: {
-                        root.pendingLoadId = modelData;
-                        root.page = "confirmLoad";
-                    }
-                }
-
-                QQC2.BusyIndicator {
-                    anchors.centerIn: parent
-                    running: root.allModelIds.length === 0
-                    visible: running
-                }
-            }
-
-            QQC2.Button {
-                Layout.fillWidth: true
-                text: qsTr("Cancel")
+            // confirm pages: [Cancel] [Confirm]
+            FlatGrayButton {
+                visible: root.page === "confirmUnload" || root.page === "confirmLoad"
                 icon.name: "dialog-cancel"
+                text: qsTr("Cancel")
                 onClicked: root.minimizeToTray()
             }
-        }
-
-        // ── page: confirmLoad ───────────────────────────────────────────
-        ColumnLayout {
-            visible: root.page === "confirmLoad"
-            Layout.fillWidth: true
-            spacing: Kirigami.Units.smallSpacing
-
-            QQC2.Label {
-                text: root.loadedModel !== ""
-                    ? qsTr("Load '%1'?\nThis unloads '%2' first.").arg(root.pendingLoadId).arg(root.loadedModel)
-                    : qsTr("Load '%1'?").arg(root.pendingLoadId)
-                wrapMode: Text.WordWrap
-                Layout.fillWidth: true
+            FlatGrayButton {
+                visible: root.page === "confirmUnload"
+                icon.name: "edit-clear-all"
+                text: qsTr("Confirm")
+                onClicked: root.confirmedUnload()
             }
-            RowLayout {
+            FlatGrayButton {
+                visible: root.page === "confirmLoad"
+                icon.name: "dialog-ok-apply"
+                text: qsTr("Confirm")
+                onClicked: root.confirmedLoad()
+            }
+
+            // load page: [Cancel] full width
+            FlatGrayButton {
+                visible: root.page === "loadModel"
                 Layout.fillWidth: true
-                QQC2.Button {
-                    Layout.fillWidth: true
-                    text: qsTr("Confirm")
-                    icon.name: "dialog-ok-apply"
-                    onClicked: root.confirmedLoad()
-                }
-                QQC2.Button {
-                    Layout.fillWidth: true
-                    text: qsTr("Cancel")
-                    icon.name: "dialog-cancel"
-                    onClicked: root.minimizeToTray()
-                }
+                icon.name: "dialog-cancel"
+                text: qsTr("Cancel")
+                onClicked: root.minimizeToTray()
             }
         }
     }
