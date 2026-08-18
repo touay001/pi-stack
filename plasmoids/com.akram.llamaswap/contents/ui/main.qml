@@ -289,7 +289,6 @@ PlasmoidItem {
                 width: parent ? parent.cellWidth : Kirigami.Units.gridUnit * 10
                 height: parent ? parent.cellHeight : Kirigami.Units.gridUnit * 1.3
                 hoverEnabled: false
-                backgroundVisible: false
 
                 ColumnLayout {
                     anchors.fill: parent
