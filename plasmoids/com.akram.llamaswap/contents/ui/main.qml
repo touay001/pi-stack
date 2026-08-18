@@ -25,12 +25,41 @@ import QtQuick.Controls as QQC2
 import org.kde.plasma.core as PlasmaCore
 import org.kde.plasma.plasmoid
 import org.kde.kirigami as Kirigami
+import org.kde.plasma.plasma5support as Plasma5Support
 
 PlasmoidItem {
     id: root
 
     // QML XMLHttpRequest in plasmoids has no same-origin restriction
     readonly property string baseUrl: "http://127.0.0.1:8080"
+
+    // ── GPU telemetry via nvidia-smi CSV polling ────────────────────────
+    readonly property int gpuCount: gpus.length
+    property var gpus: []
+    function gpuUpdated() {}
+
+    Plasma5Support.DataSource {
+        id: nvmlSource
+        engine: "executable"
+        connectedSources: []
+        queryInterval: 5000
+        onNewData: function(source, data) {
+            if (!data || !data.trim()) return;
+            const rows = [];
+            const lines = data.split("\n").filter(l => l.trim() !== "");
+            for (let i = 0; i < lines.length; ++i) {
+                const cols = lines[i].split(",").map(c => c.trim());
+                if (cols.length >= 9)
+                    rows.push({ index: String(i), name: cols[0], memTotalMb: parseFloat(cols[1])||0,
+                               memUsedMb: parseFloat(cols[2])||0, utilPct: parseFloat(cols[3])||0,
+                               tempC: parseFloat(cols[4])||0, gfxMhz: parseFloat(cols[5])||0,
+                               gfxMaxMhz: parseFloat(cols[6])||0, powerW: parseFloat(cols[7])||0,
+                               powerLimit: parseFloat(cols[8])||1 });
+            }
+            gpus = rows;
+            gpuUpdated();
+        }
+    }
 
     // ── state ───────────────────────────────────────────────────────────
     property var allModelIds: []
@@ -156,7 +185,7 @@ PlasmoidItem {
     Component.onCompleted: {
         refresh();
         plasmoid.setAction("unload", qsTr("Unload model"), "edit-clear-all");
-        _pollGpuTimer.start();
+        nvmlSource.connectSource("nvidia-smi --query-gpu=name,memory.total,memory.used,utilization.gpu,temperature.gpu,clocks.gr,current_clocks.gr,power.draw,power.limit --format=csv,noheader,nounits");
     }
 
     // context-menu action (convention: action_<name>) — still confirmed in-popup
@@ -240,6 +269,89 @@ PlasmoidItem {
                 Layout.fillWidth: true
             }
         }
+
+        // ── dynamic GPU telemetry cards ─────────────────────────────────
+        GridView {
+            visible: gpus.length > 0
+            Layout.fillWidth: true
+            Layout.maximumHeight: Kirigami.Units.gridUnit * 6
+            Layout.minimumHeight: Kirigami.Units.gridUnit * 1.5
+            clip: false
+            cellWidth: Math.min(parent.width / 2 - Kirigami.Units.largeSpacing,
+                                Kirigami.Units.gridUnit * 10)
+            cellHeight: Kirigami.Units.gridUnit * 1.3
+            contentWidth: Math.ceil(gpus.length / 2) * cellWidth + Kirigami.Units.largeSpacing
+            highlightMoveSpeed: 0
+            flickableDirection: Flickable.HorizontalFlick
+            snapMode: GridView.SnapToRow
+
+            delegate: Kirigami.Card {
+                width: parent ? parent.cellWidth : Kirigami.Units.gridUnit * 10
+                height: parent ? parent.cellHeight : Kirigami.Units.gridUnit * 1.3
+                hoverEnabled: false
+                backgroundVisible: false
+
+                ColumnLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: Kirigami.Units.smallSpacing
+                    anchors.rightMargin: Kirigami.Units.smallSpacing
+                    anchors.topMargin: Kirigami.Units.smallSpacing / 2
+                    anchors.bottomMargin: Kirigami.Units.smallSpacing / 2
+                    spacing: Kirigami.Units.smallSpacing / 3
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Kirigami.Units.smallSpacing / 2
+                        QQC2.Label {
+                            text: modelData.name
+                            elide: Text.ElideRight
+                            font.pixelSize: Kirigami.Units.gridUnit * 0.7
+                            color: Kirigami.Theme.disabledTextColor
+                            Layout.fillWidth: true
+                        }
+                        QQC2.Label {
+                            text: qsTr("%1%").arg(modelData.utilPct.toFixed(0))
+                            font.bold: true
+                            font.pixelSize: Kirigami.Units.gridUnit * 0.7
+                            color: modelData.utilPct >= 90 ? "#fbbf24"
+                                    : modelData.utilPct >= 50 ? "#3b82f6"
+                                    : Kirigami.Theme.disabledTextColor
+                        }
+                    }
+                    Rectangle {
+                        Layout.fillWidth: true
+                        height: Kirigami.Units.smallSpacing / 2
+                        radius: height / 2
+                        color: Kirigami.Theme.alternateBackgroundColor
+
+                        Rectangle {
+                            height: parent.height; radius: parent.radius
+                            width: Math.max(height, parent.width * Math.min(1, modelData.memUsedMb / Math.max(1, modelData.memTotalMb)))
+                            color: modelData.tempC < 55 ? "#3b82f6"
+                                   : modelData.tempC < 65 ? "#f59e0b"
+                                   : "#ef4444"
+                        }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Kirigami.Units.smallSpacing / 2
+                        QQC2.Label {
+                            text: qsTr("VRAM %1/%2 GB").arg((modelData.memUsedMb/1024).toFixed(1)).arg((modelData.memTotalMb/1024).toFixed(0))
+                            font.pixelSize: Kirigami.Units.gridUnit * 0.6
+                            color: Kirigami.Theme.disabledTextColor
+                            Layout.fillWidth: true
+                        }
+                        QQC2.Label {
+                            text: qsTr("%1°C").arg(Math.round(modelData.tempC).toString())
+                            font.pixelSize: Kirigami.Units.gridUnit * 0.6
+                            color: modelData.tempC < 55 ? "#3b82f6" : modelData.tempC < 65 ? "#f59e0b" : "#ef4444"
+                        }
+                    }
+                }
+            }
+        }
+
+        Item { Layout.fillHeight: visible; visible: gpus.length === 0 }
 
         // ── model list (Load page only) ─────────────────────────────────
         ListView {
