@@ -419,3 +419,54 @@ itself cannot grow (physics: 35B + 250k KV ≫ 32 GB VRAM) — this upgrades the
    mid-run and required manual restart).
 6. prime: decide defaultModel vs. actually-served models (see open items above).
 
+
+---
+
+# Plasmoid status — llama-swap tray control (2026-08-18, session handoff)
+
+## Current state: USER'S WIP DASHBOARD VERSION + load-blocking fixes
+
+A newer "LlamaSwap" dashboard iteration (GPU telemetry via nvidia-smi, Kirigami.Card grid,
+CMakeLists, desktop file, PNG) is HEAD — authored outside the main session. It would not
+load at all; fixes applied on top (commit b97a9a4 + highlight fix):
+
+1. metadata.json had `KPackageStructure: "Plasma/LookAndFeel"` and NO `Id` → Plasma refused
+   the package outright (journal: "does not match requested format"). Fixed: Id
+   com.akram.llamaswap, Plasma/Applet, NotificationArea keys.
+2. `backgroundVisible` (removed Kirigami API) — deleted.
+3. `highlightMoveSpeed` → `highlightMoveDuration` (wrong property name).
+
+## PENDING (next session's first fix)
+
+4. `queryInterval` on Plasma5Support.DataSource (main.qml ~line 45) — property does not
+   exist → load aborts. The executable engine runs each command ONCE per connect; replace
+   with a re-arming Timer: every 5 s `connectedSources = []; connectSource("<nvidia-smi cmd>")`.
+   The command string lives in Component.onCompleted (~line 188). There may be 1-2 more
+   dead properties after this one — same pattern, one-liners, verify via
+   `journalctl --user --since "1 minute ago" | grep "error when loading applet"` after each
+   plasmashell restart.
+
+## Plasma 6.7 API constraint list (learned via runtime errors — check before writing QML)
+
+- metadata.json: NO `X-Plasma-API`, NO `X-Plasma-MainScript`, NO `X-KDE-PluginInfo-*`;
+  KPlugin.Id is MANDATORY. Pattern source: stock systemmonitor plasmoid.
+- `QQC2.Separator` not a type → use `Kirigami.Separator`.
+- `Plasmoid.toolTipMainText`/`toolTipSubText` removed → default tooltip from metadata.
+- Inline `component X : Y {}` declarations rejected by this parser → file-scoped component
+  (see contents/ui/FlatGrayButton.qml).
+- `Kirigami.Card.backgroundVisible` removed.
+- GridView: `highlightMoveDuration` (not *Speed).
+- DataSource: no `queryInterval`.
+- plasmashell is NOT systemd-managed here; restart = pkill + manual relaunch with session
+  env: DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus XDG_RUNTIME_DIR=/run/user/1000
+  XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY=wayland-0 DISPLAY=:0, `nohup plasmashell
+  --replace &`. A session watchdog sometimes respawns it, sometimes not.
+- Install = symlink: ~/.local/share/plasma/plasmoids/com.akram.llamaswap →
+  ~/Projects/pi-stack/plasmoids/com.akram.llamaswap (repo is source of truth; hand-copied
+  dirs drift — that's how the package broke).
+
+## Verified-working previous version (fallback)
+
+The pre-dashboard version (confirmation page-machine + FlatGrayButton floating layout,
+borderless message area) is commit `5b462d2` — fully working except the final visual
+pass. `git checkout 5b462d2 -- plasmoids/` restores it.

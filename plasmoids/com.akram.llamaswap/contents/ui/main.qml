@@ -281,7 +281,7 @@ PlasmoidItem {
                                 Kirigami.Units.gridUnit * 10)
             cellHeight: Kirigami.Units.gridUnit * 1.3
             contentWidth: Math.ceil(gpus.length / 2) * cellWidth + Kirigami.Units.largeSpacing
-            highlightMoveSpeed: 0
+            highlightMoveDuration: 0
             flickableDirection: Flickable.HorizontalFlick
             snapMode: GridView.SnapToRow
 
