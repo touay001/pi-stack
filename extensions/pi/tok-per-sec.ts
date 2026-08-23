@@ -2,18 +2,23 @@
  * tok/s + observability — pi footer & prime widget (one extension, two modes).
  *
  * PI (in-process TUI, ctx.ui.theme present) — replaces the footer with a
- * bracketed two-line layout (user-specified 2026-08-17):
+ * bracketed layout (user-specified 2026-08-17; statuses moved to line 3
+ * 2026-08-23 so extension status text like context-budget's
+ * `budget: off:Nt ≈K · recall:N · C:N` stops crowding the stats run — and
+ * survives narrow terminals, where the old inline seg2 was dropped on
+ * overflow):
  *
- *   [↑20k ↓2.5k R96k CH89.0% 63.4%/33k (auto) ] [▣ #4 7/12 ] [80.8 tok/s (avg 71.7)  21k/33k 63.4%  ▓▓▓▓▓▓░░░░  ● ]
+ *   [↑20k ↓2.5k R96k CH89.0% 63.4%/33k (auto) ] [80.8 tok/s (avg 71.7)  21k/33k 63.4%  ▓▓▓▓▓▓░░░░  ● ]
  *   ~/Projects/karousel/karousel (master)                                                              ornith1.0-35b-nvfp4
+ *   budget: off:14t ≈3k · recall:2 · C:0
  *
  *   seg1  session token stats + context %/(window) + (thinking level when
  *         the model reasons; W/$ only when nonzero — local stacks show
  *         exactly the mock's segments)
- *   seg2  extension statuses via footerData (progress-buffer's live
- *         `▣ #id done/total`); the whole bracket is omitted when empty
  *   seg3  observability: tok/s (avg) · ⟳N · used/win % · gauge · EOS LED
  *   line2 cwd (~-shortened) + git branch, model name right-aligned
+ *   line3 extension statuses via footerData, one dim truncated line —
+ *         same convention as pi's built-in footer (omitted when empty)
  *
  * PRIME (daemon worker — ctx.ui.theme absent; setFooter is a no-op there) —
  * publishes the same observability segments as a string[] widget below the
@@ -138,6 +143,7 @@ function scanEntries(ctx: ExtensionContext): SessionStats {
 function eosLed(theme: Theme, lastStopReason: string | undefined): string {
   const bold = (x: string) => (typeof theme.bold === "function" ? theme.bold(x) : x);
   const led = "●"; // U+25CF colorizes reliably (fallback faces can ignore SGR)
+
   return lastStopReason === "stop"
     ? theme.fg("success", bold(led))
     : lastStopReason === "error"
@@ -145,6 +151,7 @@ function eosLed(theme: Theme, lastStopReason: string | undefined): string {
       : lastStopReason === "length" || lastStopReason === "aborted"
         ? theme.fg("warning", bold(led))
         : theme.fg("dim", led);
+
 }
 
 export default function tokPerSec(pi: ExtensionAPI): void {
@@ -218,6 +225,7 @@ export default function tokPerSec(pi: ExtensionAPI): void {
   function composeObservability(theme: Theme, ctx: ExtensionContext, stats: SessionStats): string {
     const parts: string[] = [];
     const t = tokText();
+    let v = 0;
     if (t) parts.push(theme.fg("dim", t));
     if (stats.compactionCount > 0) {
       const bold = (x: string) => (typeof theme.bold === "function" ? theme.bold(x) : x);
@@ -231,13 +239,18 @@ export default function tokPerSec(pi: ExtensionAPI): void {
           usage.tokens !== null && usage.tokens !== undefined
             ? usage.tokens
             : Math.round((pct / 100) * usage.contextWindow);
-        parts.push(colorForThreshold(theme, pct, `${formatTokens(used)}/${formatTokens(usage.contextWindow)} ${pct.toFixed(1)}%`));
-        parts.push(renderContextGauge(theme, usage, { showPercent: false }));
+            v = used;
+        if (used > 0){
+          parts.push(colorForThreshold(theme, pct, `${formatTokens(used)}/${formatTokens(usage.contextWindow)} ${pct.toFixed(1)}%`));
+          parts.push(renderContextGauge(theme, usage, { showPercent: false }));
+        }
       }
     } catch {
       /* usage unavailable in this mode — omit the segment */
     }
-    parts.push(eosLed(theme, stats.lastStopReason));
+    if (v > 0){
+      parts.push(eosLed(theme, stats.lastStopReason));
+    }
     return parts.join("  ");
   }
 
@@ -295,8 +308,16 @@ export default function tokPerSec(pi: ExtensionAPI): void {
         },
         render(width: number): string[] {
           const stats = scanEntries(ctx);
+          /** Guarded status-map read — empty map when unavailable. */
+          const readStatuses = (): ReadonlyMap<string, string> => {
+            try {
+              return footerData.getExtensionStatuses();
+            } catch {
+              return new Map();
+            }
+          };
 
-          // --- seg1: session token stats + context + (thinking) ---
+          // --- seg1: session token stats ---
           const seg1Parts: string[] = [];
           if (stats.totalInput) seg1Parts.push(`↑${formatTokens(stats.totalInput)}`);
           if (stats.totalOutput) seg1Parts.push(`↓${formatTokens(stats.totalOutput)}`);
@@ -310,51 +331,38 @@ export default function tokPerSec(pi: ExtensionAPI): void {
           }
           if (stats.totalCost) seg1Parts.push(`$${stats.totalCost.toFixed(3)}`);
 
-          const usage = ctx.getContextUsage();
-          const model = (ctx as { model?: { id?: string; contextWindow?: number; reasoning?: boolean } }).model;
-          const contextWindow = usage?.contextWindow ?? model?.contextWindow ?? 0;
-          if (usage && usage.percent !== null && usage.percent !== undefined) {
-            const pct = usage.percent;
-            seg1Parts.push(
-              colorForThreshold(theme, pct, `${pct.toFixed(1)}%/${formatTokens(contextWindow)}`)
-            );
-          } else {
-            seg1Parts.push(theme.fg("dim", `?/${formatTokens(contextWindow)}`));
-          }
-          const model2 = (ctx as { model?: { reasoning?: boolean } }).model;
-          if (model2?.reasoning) {
-            // getThinkingLevel lives on the pi API object, not the event ctx.
-            seg1Parts.push(theme.fg("dim", `(${pi.getThinkingLevel()})`));
-          }
 
-          // --- seg2: extension statuses (progress-buffer's live counter) ---
-          let seg2 = "";
-          try {
-            const statuses = [...footerData.getExtensionStatuses().values()];
-            if (statuses.length > 0) seg2 = statuses.join(theme.fg("dim", " · "));
-          } catch {
-            /* statuses unavailable — omit the segment */
-          }
-
-          // --- seg3: observability run ---
-          const seg3 = composeObservability(theme, ctx, stats);
+          // --- seg3: observability run, LED BY the budget status when present
+          //     (context-budget publishes `budget: off:Nt · archive≈K · …`
+          //     via setStatus; inline it just before the tok/s readout) ---
+          const seg3 = (() => {
+            const base = composeObservability(theme, ctx, stats);
+            const budgetRaw = readStatuses().get("budget");
+            if (!budgetRaw) return base;
+            const budget = budgetRaw.replace(/^budget:\s*/, "");
+            const cleanBudget = budget.replace(/\s+\([^)]+\)\s*$/, "").trim();
+            return theme.fg("dim", "| " + cleanBudget + " | ") + base;
+            //return theme.fg("dim", "| " + budget) + theme.fg("dim", " |") + base;
+          })();
 
           const bracket = (inner: string) =>
             theme.fg("dim", " ") + inner + theme.fg("dim", " ");
 
           let line1 = bracket(seg1Parts
             .map((p) => (p.includes("\x1b") ? p : theme.fg("dim", p)))
-            .join(theme.fg("dim", " ")));
-          if (seg2) line1 += " " + bracket(seg2);
-          line1 += " " + bracket(seg3);
+            .join(theme.fg("dim", " "))) + bracket(seg3);
 
           // --- line2: cwd + branch, model right-aligned ---
           let cwd = ctx.sessionManager.getCwd();
           if (process.env.HOME) cwd = cwd.replace(process.env.HOME, "~");
           const branch = footerData.getGitBranch();
           const left2 = theme.fg("dim", cwd + (branch ? ` (${branch})` : ""));
-          const modelName = (ctx as { model?: { id?: string } }).model?.id || "no-model";
-          const right2 = theme.fg("dim", modelName);
+          const model2 = (ctx as { model?: { id?: string; reasoning?: boolean } }).model;
+          const modelName = model2?.id || "no-model";
+          // Thinking level appended to the model name (e.g. "qwen3.6… (medium)") —
+          // getThinkingLevel lives on the pi API object, not the event ctx.
+          const level = model2?.reasoning ? pi.getThinkingLevel() : null;
+          const right2 = theme.fg("dim", level ? `${modelName} (${level})` : modelName);
 
           let line2: string;
           const leftW = stripAnsi(left2).length;
@@ -365,15 +373,19 @@ export default function tokPerSec(pi: ExtensionAPI): void {
             line2 = left2;
           }
 
-          // Overflow: line1 too wide → drop seg2, then hard-cut ANSI-aware.
-          if (stripAnsi(line1).length > width) {
-            line1 = bracket(seg1Parts
-              .map((p) => (p.includes("\x1b") ? p : theme.fg("dim", p)))
-              .join(theme.fg("dim", " "))) + " " + bracket(seg3);
-            if (stripAnsi(line1).length > width) line1 = truncateVisible(line1, width);
-          }
+          // Overflow: line1 too wide → hard-cut ANSI-aware.
+          if (stripAnsi(line1).length > width) line1 = truncateVisible(line1, width);
 
-          return [line1, line2];
+          // --- line3: remaining extension statuses (budget is inlined into
+          //     seg3; progress-buffer's ▣ etc. stay here) — one dim line ---
+          const lines = [line1, line2];
+          const rest = [...readStatuses().entries()]
+            .filter(([key]) => key !== "budget")
+            .map(([, text]) => text);
+          if (rest.length > 0) {
+            lines.push(truncateVisible(theme.fg("dim", rest.join("  ")), width));
+          }
+          return lines;
         },
       };
     };

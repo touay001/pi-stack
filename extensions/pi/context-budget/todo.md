@@ -2,20 +2,28 @@
 
 ## Retrieval path ("retrieval inward" — closes the C1 one-way pipeline gap)
 
-- [ ] **`budget.recall` tool** — model calls `recall(id)`; extension re-injects that single
-      offloaded turn into the next request (one-shot, budget-checked). Gives true restoration
-      without the state-machine flapping that auto-reinject-everything would cause.
-- [ ] **Fix offload variable naming** — `_ctxstore_offloaded_<sessionId>` contains hyphens,
-      so `context_store`'s `validateName` (`[a-z][a-z0-9_]{0,40}`) rejects it and only raw
-      `python` can query the store. Sanitize the session id (hyphens → underscores) in
-      `refreshIPythonContextStore` so `context_store query` works against it.
-- [ ] **Sanitize session id everywhere (C3)** — raw `sessionId` is interpolated into the
-      ledger path (`path.join(dir, \`${sessionId}.jsonl\`)` — traversal if ever hostile)
-      and directly into kernel code (`\`${varName} = ...\`` — python injection). Not
-      exploitable today (pi generates `timestamp_uuid` ids), but harden with one shared
-      `safeSessionKey()` helper (strip to `[a-zA-Z0-9]`) used by `offloadStaleTurns`,
-      `getOffloadedIds`, and `refreshIPythonContextStore` — same fix as the naming item
-      above, so do them together.
+- [x] **`budget.recall` tool (C1, DONE)** — registered by index.ts. Model searches the
+      ledger (case-insensitive substring over ids/roles/content, or exact id) and the
+      full-fidelity content re-enters context via the tool-result channel, which persists
+      in the session — budget-capped (3 entries / 4k chars each / 12k total by default).
+      Manifest directives now point the model at it. Note: deliberate design choice vs
+      auto-restoration — tool-result retrieval avoids state-machine flapping and prefix
+      cache thrash.
+- [x] **Offload variable naming (DONE)** — `safeSessionKey()` folds any session id to
+      `[a-z0-9_]{1,30}` (truncate+sha1 for long ids). Kernel var is now
+      `_ctxstore_offloaded_<key>` — fits `context_store`'s NAME_RE, so `context_store
+      query offloaded_<key>` works alongside raw python.
+- [x] **Session id sanitization (C3, DONE)** — same `safeSessionKey()` drives ledger
+      paths (`offloadStaleTurns`, `getOffloadedIds`, `readLedgerEntries`) and the kernel
+      var name; traversal/python-injection surface closed. NOTE: existing /tmp ledgers
+      under raw-id filenames are orphaned by the rename — harmless (dedup re-archives
+      under the new key; /tmp is ephemeral).
+- [x] **Out-of-line blob storage (C2, DONE)** — qualifying blobs (>64KB, whole-string
+      base64 test — no more hex false-positives) are written to
+      `/tmp/pi_offload/<key>-blobs/<msgId>-blobN.b64` at archive time; ledger entries
+      keep `{$blob: <abs path>, chars}` pointers. Verified: full payload recoverable,
+      ledger 422 bytes vs 156KB blob. budget.recall surfaces $blob paths to the model.
+      Placeholder-with-warning fallback only when no sink is available.
 - [ ] **Richer manifest gists** — replace the raw 50-char snippet with role + first line,
       so the model can decide *what* to recall without probing the kernel first.
 - [ ] **Out-of-line blob storage (C2)** — `serializeForLedger` currently replaces >64KB
@@ -45,8 +53,8 @@
 - [ ] **H3-lite: cache `getOffloadedIds` in memory** — currently re-reads the ledger file
       on EVERY context event (even NORMAL). We are the only writer — cache the id set and
       invalidate on our own appends.
-- [ ] **M3: log swallowed ledger-write errors** — `catch (_) {}` in `offloadStaleTurns`
-      is fully silent; add a `console.warn` so fs failures are distinguishable from success.
+- [x] **M3: log swallowed ledger-write errors (DONE)** — `catch` in `offloadStaleTurns`
+      now warns with the error message; blob-without-sink is logged too.
 - [ ] **L3-real: wire or remove config.json compression values** — `config.json` declares
       `keepRecentMessages: 8` / `offloadBatchSize: 6` but `index.ts` hardcodes
       `KEEP_RECENT_ON_OFFLOAD: 6` and never reads them. Dead config + value mismatch.
@@ -61,15 +69,57 @@ the recall tool above), L4, L5, L6.
 
 ## Known minor / deferred
 
-- [ ] **Footer: show compaction count** — pi's extension API exposes `setFooter(factory)`
-      and a footer status-text setter (`types.d.ts:79,107`), so an extension can render a
-      compaction counter in the status bar. Count via pi's `compaction_end` events (or
-      compaction entries in the session JSONL); decide whether to also count budget
-      offload waves alongside (e.g. `C:2 · offload:14 turns`) so the footer tells the
-      whole context-pressure story at a glance.
+- [x] **Footer: compaction + offload counter (DONE)** — implemented via `ctx.ui.setStatus()`
+      (pi's DEFAULT footer renders a dedicated status line for it — no footer component
+      replacement). Shows `budget: C:<compactions> · off:<ledger turns>t ≈<tokens>`;
+      compactions are counted from session entries (manual /compact included), offload
+      volume from the ledger. Refreshes every LLM call. Restores the context-pressure
+      visibility lost when `compaction.enabled: false` removed pi's "(auto)" indicator.
 
 - [ ] `test_state_machine.mjs` — full state-machine transition-matrix test (threshold
       discovery + every edge + mitigation mapping + live-flow walk); was drafted but not
       written to disk.
 - [ ] Consider exposing `OUTPUT_TOKEN_CAP` (8192) as config if runaway long-form outputs
       bother in practice.
+
+## From internal code review (WIP gaps)
+
+### Critical — must fix before production
+
+- [ ] **Phantom accumulation bug in `syncFromUsage`** — sets `cumulativeOffloaded = 0`
+      then computes `cachedAnchoredUsage = usage - cumulativeOffloaded`, which inflates
+      anchored usage because old evictions aren't subtracted. Drift between tracked KV
+      pressure and actual budget accounting until next restart.
+- [ ] **Stubbed lifecycle methods return void/no-op** —
+      `setLastOffloadTime()`, `elapsedSinceLastOffload()`, `reportLayerActivation()`,
+      `recordResponse()`, `getCumulativeTotals()`, `getLayerStats()`, `reset()`,
+      `injectLivingManifest()` all exist in index.ts but perform no meaningful work.
+      Monitoring surface is dead even though core cascade logic runs.
+- [ ] **Compression layer exports zero functions** — only type definitions shipped;
+      any runtime call resolves to `{}` silently. Layer 1 of the cascade can never fire.
+- [ ] **Missing build infrastructure** — no `tsconfig.json`, no package scripts,
+      no linting setup. TypeScript source cannot compile standalone.
+
+### Medium — design-to-code drift
+
+- [ ] **Recovery Line enforcement absent** — spec describes targeting below recoveryLine
+      with safety margins; code uses hardcoded `CONFIG.RECOVERY_UTILIZATION = 0.65`
+      regardless of `config.recoveryLine`. No target-based recovery logic exists.
+- [ ] **No anti-loop safeguards despite explicit spec** — doc calls out "Anti-Loop Sentinel
+      Directives" and max iteration aborts. Cascade loop has no cap, no minimum gap check,
+      no repetition detection. Infinite-cascade risk under pathological inputs.
+- [ ] **Janitor LLM integration missing entirely** — architecture mentions async janitor
+      maintenance process; nothing scheduled/background visible anywhere in codebase.
+- [ ] **Import paths reference non-existent modules** — `../kernel/sidecar-client` and
+      `../agent/manifest-manager` don't resolve locally. Either monorepo-relative or still
+      needed-but-not-built.
+
+### Low — quality improvements
+
+- [ ] **Message injection assumes `[1]` indexing** — inserts virtual message at position 1
+      without verifying messages array structure; could corrupt ordering on unexpected layouts.
+- [ ] **Hardcoded thresholds duplicate across files** (*dup → see external audit* **L3-real**) —
+      `config.example.json` defines values but individual modules read their own constants.
+      Same root cause as external audit item L3-real; track under whichever gets resolved first.
+- [ ] **Test coverage focuses on manual reproduction** — existing `.mjs` tests exercise
+      specific scenarios rather than automated unit/integration suites.

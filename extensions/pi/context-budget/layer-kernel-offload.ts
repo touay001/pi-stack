@@ -42,6 +42,32 @@ export function stableMsgId(m: AgentMessage): string | null {
 /** Sentinel for "untrackable message" set lookups (never matches a real id) */
 export const UNTRACKED_MSG = "\u0000untracked";
 
+/**
+ * Filesystem- and kernel-safe session key (C3 fix).
+ *
+ * pi generates ids like `2026-08-23T07-32-56-463Z_01a02d89-...` — safe today,
+ * but the raw id was interpolated into ledger paths (traversal risk) AND into
+ * kernel python code (injection risk). This folds any id deterministically
+ * into `[a-z0-9_]{1,30}`:
+ *   - strips everything outside [a-zA-Z0-9], lowercases (timestamp T/Z markers)
+ *   - ids longer than 30 chars are truncated + tagged with a sha1 fragment,
+ *     keeping the mapping stable and collision-resistant
+ * `offloaded_<key>` also fits context_store's NAME_RE (`[a-z][a-z0-9_]{0,40}`),
+ * so the kernel variable becomes queryable via the context_store tool.
+ */
+// crypto and fs are only needed for specific functions (hashing, archival)
+import { createHash } from "crypto";
+import * as fs from "fs";
+import * as pathModule from "path";
+
+export function safeSessionKey(sessionId: string): string {
+    const sanitized = String(sessionId ?? "").replace(/[^a-zA-Z0-9]/g, "").toLowerCase();
+    if (!sanitized) return "session";
+    if (sanitized.length <= 30) return sanitized;
+    const hash = createHash("sha1").update(String(sessionId)).digest("hex").slice(0, 8);
+    return `${sanitized.slice(0, 21)}_${hash}`; // ≤ 30 chars
+}
+
 /** How many stale UNITS to pull out per CRITICAL pressure wave */
 const OFFLOAD_BATCH = 6;
 
@@ -113,11 +139,12 @@ export function offloadStaleTurns(
 
     // ── Emit the ledger for the Python side ───────────────────────────────
     try {
-        const fs = require("fs");
-        const path = require("path");
+        // Uses top-level ESM imports: import * as fs from "fs"; import * as pathModule from "path";
         const dir = "/tmp/pi_offload";
-        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive:true });
-        const file = path.join(dir, `${sessionId}.jsonl`);
+        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+        const key = safeSessionKey(sessionId);
+        const file = pathModule.join(dir, `${key}.jsonl`);
+        const blobDir = pathModule.join(dir, `${key}-blobs`);
         const existingIds = readLedgerIds(file);
         const payloadLines: string[] = [];
         for (const b of batch) {
@@ -127,19 +154,32 @@ export function offloadStaleTurns(
                 if (existingIds.has(id) || archivedIds.has(id)) continue; // crash/retry dedup
                 archivedIds.add(id);
                 totalTokens += messagePayloadTokens(m);
+
+                // C2 fix: binary blobs go to side files; the ledger keeps a
+                // $blob pointer — full fidelity WITHOUT megabytes inside the
+                // JSONL / per-call kernel sync line.
+                let blobSeq = 0;
+                const blobSink = (data: string): string => {
+                    if (!fs.existsSync(blobDir)) fs.mkdirSync(blobDir, { recursive: true });
+                    const fname = `${id.replace(/[^a-zA-Z0-9_-]/g, "_")}-blob${blobSeq++}.b64`;
+                    fs.writeFileSync(pathModule.join(blobDir, fname), data, "utf8");
+                    return pathModule.join(blobDir, fname); // absolute pointer for recall/python
+                };
                 payloadLines.push(JSON.stringify({
                     ts: Date.now(),
                     id,
                     role: m.role,
-                    content: serializeForLedger(m),
+                    content: serializeForLedger(m, blobSink),
                 }));
             }
         }
         if (payloadLines.length > 0) {
             fs.appendFileSync(file, payloadLines.join('\n') + '\n', { encoding:"utf-8" });
         }
-    } catch (_) {
-        // best-effort; failure must not block the request
+    } catch (err) {
+        // Best-effort by design (must not block the request) — but never
+        // SILENT: fs failures must be distinguishable from success (M3).
+        console.warn(`[context-budget] ledger write failed: ${err instanceof Error ? err.message : String(err)}`);
     }
 
     // Physically remove them from the prompt view by returning ids.
@@ -148,6 +188,12 @@ export function offloadStaleTurns(
         archivedIds,
         tokensRemoved: totalTokens,
     };
+}
+
+/** Estimated tokens of a message's full provider payload — exported for the
+ *  recent-window protection budget in index.ts. */
+export function estimateMessageTokens(m: AgentMessage): number {
+    return messagePayloadTokens(m);
 }
 
 /** Estimated tokens of a message's full provider payload (prose, toolCall
@@ -176,17 +222,32 @@ function messagePayloadTokens(m: AgentMessage): number {
     return Math.max(1, Math.round(chars / 4));
 }
 
-/** Whole-fidelity serialization with huge base64 blobs (images) replaced by
- *  placeholders — keeps the JSONL ledger and the kernel sync line lean. */
-function serializeForLedger(m: AgentMessage): unknown {
-    const stripBlobs = (_k: string, v: unknown) => {
-        if (typeof v === "string" && v.length > 65536 && /^[A-Za-z0-9+/=\r\n]+$/.test(v.slice(0, 256))) {
-            return `[base64 blob omitted from ledger — ${v.length} chars]`;
+/** Whole-string base64 test. The old check only sampled the first 256 chars,
+ *  which also matched long hex strings — now the ENTIRE string must be
+ *  base64 charset before it is treated as a binary blob. */
+function isBase64Blob(v: string): boolean {
+    return v.length > 65536 && /^[A-Za-z0-9+/=\r\n]+$/.test(v);
+}
+
+/**
+ * Whole-fidelity serialization (C2 fix). Binary blobs (image payloads etc.)
+ * are extracted to side files via `onBlob` — the ledger entry keeps a
+ * `{$blob: <absolute path>, chars}` pointer, so nothing is lost while the
+ * JSONL and the per-call kernel sync line stay lean. Without `onBlob` (no
+ * sink available) an explicit placeholder is stored and the loss is LOGGED,
+ * never silent.
+ */
+function serializeForLedger(m: AgentMessage, onBlob?: (data: string) => string): unknown {
+    const handle = (_k: string, v: unknown) => {
+        if (typeof v === "string" && isBase64Blob(v)) {
+            if (onBlob) return { $blob: onBlob(v), chars: v.length };
+            console.warn(`[context-budget] base64 blob (${v.length} chars) reduced to placeholder — no blob sink provided`);
+            return `[base64 blob omitted — ${v.length} chars]`;
         }
         return v;
     };
     try {
-        return JSON.parse(JSON.stringify(m.content ?? m.summary ?? m, stripBlobs));
+        return JSON.parse(JSON.stringify(m.content ?? m.summary ?? m, handle));
     } catch {
         return String(m.content ?? "").slice(0, 2000);
     }
@@ -195,7 +256,6 @@ function serializeForLedger(m: AgentMessage): unknown {
 function readLedgerIds(file: string): Set<string> {
     const existingIds = new Set<string>();
     try {
-        const fs = require("fs");
         if (fs.existsSync(file)) {
             const data = fs.readFileSync(file, "utf8");
             const lines = data.trim().split("\n").slice(-2000);
@@ -215,6 +275,28 @@ function readLedgerIds(file: string): Set<string> {
  * Retrieve the set of all message IDs that have been offloaded for the current session.
  */
 export function getOffloadedIds(sessionId: string): Set<string> {
-    const path = require("path");
-    return readLedgerIds(path.join("/tmp/pi_offload", `${sessionId}.jsonl`));
+    return readLedgerIds(pathModule.join("/tmp/pi_offload", `${safeSessionKey(sessionId)}.jsonl`));
+}
+
+/**
+ * Read the full parsed ledger for a session (all entries, chronological).
+ * Used by the Living Manifest refresh and the budget.recall tool.
+ */
+export function readLedgerEntries(sessionId: string): Array<Record<string, unknown>> {
+    // Uses top-level ESM imports
+    const file = pathModule.join("/tmp/pi_offload", `${safeSessionKey(sessionId)}.jsonl`);
+    const entries: Array<Record<string, unknown>> = [];
+    try {
+        if (!fs.existsSync(file)) return entries;
+        for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+            if (!line.trim()) continue;
+            try {
+                const obj = JSON.parse(line);
+                if (obj && typeof obj === "object" && obj.id) entries.push(obj);
+            } catch { /* torn tail line from a crash — skipped; re-archived next wave */ }
+        }
+    } catch (err) {
+        console.warn(`[context-budget] ledger read failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return entries;
 }

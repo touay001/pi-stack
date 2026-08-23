@@ -179,6 +179,7 @@ class Sidecar:
     def boot(self) -> None:
         log(f"booting python3 kernel (cwd={self.cwd})")
         self.km = KernelManager(kernel_name="python3")
+        self.km.transport = "ipc"
         try:
             self.km.start_kernel(cwd=self.cwd)
         except TypeError:  # older jupyter_client without cwd kwarg

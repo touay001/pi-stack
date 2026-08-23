@@ -70,8 +70,8 @@ section("TEST 1: evaluatePreRequest() State Drift Bug");
 
     // BUG: state should be WARNING (util >= 0.75 * cap ≈ 89,113... let's adjust)
     // Actually at 85000/118818 = ~0.715 — below warning threshold of 0.75
-    # BUG: state may be undefined if transition() never called
-    # assert(eval_70.state === BudgetState.NORMAL || eval_70.state === BudgetState.WARNING, 
+// BUG CHECK: state may be undefined if transition() never called
+    // assert(eval_70.state === BudgetState.NORMAL || eval_70.state === BudgetState.WARNING,
         `At ${snap_70.tokens} tokens: state=${eval_70.state}, util=${(eval_70.utilization * 100).toFixed(2)}%`);
 
     // Now push to ~90% utilization — should trigger CRITICAL
