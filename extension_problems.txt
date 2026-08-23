@@ -1,0 +1,89 @@
+ /home/akram/Projects/pi-stack/extensions/pi/context-budget/
+
+ It is an extension for pi agent to replace compacting the context with comoression and offloading to system RAM. The extension is located at
+    /home/akram/Projects/pi-stack/extensions/pi/context-budget/. The documentation for the extestension is located at
+    /home/akram/Projects/pi-stack/docs/. There are some related extensions:
+    1- /home/akram/Projects/pi-stack/extensions/pi/tok-per-sec.ts
+    2- /home/akram/Projects/pi-stack/extensions/pi/progress-buffer.ts
+    3- /home/akram/Projects/pi-stack/extensions/pi/context-gauge.ts
+    4-  /home/akram/Projects/pi-stack/extensions/pi/chunk-reader.ts
+
+    The extension progress:
+    /home/akram/Projects/pi-stack/pi-context-budget-analysis-progress.md
+
+    The problem:
+    The extension stats: Normal ---> Warning ---> Critical ---> Offload ---> (Hult). It should conteinue as normal
+
+
+ OK now I have a very precise picture. Let me verify my understanding against your description:
+
+ What I believe is happening — step-by-step for each case
+
+ ### Case 1 — "loops back" / stuck in CRITICAL
+
+ Your log tells the story clearly:
+
+ ┌───────────────────────────────────────────────────────────────┬──────────────────────────────────────┬──────────┐
+ │ Sequence                                                      │ What Happens                         │ Correct? │
+ ├───────────────────────────────────────────────────────────────┼──────────────────────────────────────┼──────────┤
+ │ NORMAL → WARNING @ 76.6%                                      │ Passes hysteresis gate ≥0.75         │ ✅       │
+ ├───────────────────────────────────────────────────────────────┼──────────────────────────────────────┼──────────┤
+ │ WARNING → CRITICAL @ 85.6%                                    │ Passes gate ≥0.90                    │ ✅       │
+ ├───────────────────────────────────────────────────────────────┼──────────────────────────────────────┼──────────┤
+ │ Offload fires, archived=9 turns, removes ~9 K tokens          │ JSONL trimmed ✓, kernel var loaded ✓ │ ✅       │
+ ├───────────────────────────────────────────────────────────────┼──────────────────────────────────────┼──────────┤
+ │ Debug entry: recommendCompaction=true while still in CRITICAL │ ❌ THE BUG IS HERE                   │ 🔴       │
+ └───────────────────────────────────────────────────────────────┴──────────────────────────────────────┴──────────┘
+
+ I traced the exact path through the code:
+
+ 1. Offload succeeds → setCumulativeOffloadedTokens(result.offloadedCount) sets it to this round's number only (assignment, not addition)
+ 2. syncPostMitigation(postOffloadTokens) updates _anchoredUsageTokens = postOffloadTokens AND calls transition(util) — this DOES transition state
+ correctly internally
+ 3. BUT then the function returns {messages} with archived turns stripped
+ 4. Provider processes smaller array → reports lower usage on NEXT response
+ 5. Next incoming request → addMessages() re-anchors via getContextUsage() → NEW snapshot replaces old one
+ 6. evaluatePreRequest() computes adjustedSnapshot = new_snapshot − _cumulativeOffloadedTokens
+ 7. Since _cumulativeOffloadedTokens was set PER-ROUND (not accumulated), previous rounds' savings are GONE
+ 8. Projection sees projected input > available budget → recommendCompaction = true AGAIN
+ 9. State stays CRITICAL → loop repeats forever
+
+ Root cause #1: setCumulativeOffloadedTokens(v) does assignment (=). It should accumulate (+=). Each call wipes prior rounds' savings, so the ledger
+ always forgets history. Future evaluations see zero saved tokens even though disk storage has been reduced multiple times.
+
+ Root cause #2: Non-snapshot estimation path treats ALL current context as usable capacity without subtracting any prior compression history. A single
+ large tool output pushes projection past 0.90 instantly → direct jump to CRITICAL.
+
+ ### Case 2 — "Normal → Critical directly"
+
+ Same root cause #2 magnified: without any snapshot data, the fallback projection walks all live messages as if they were freshly-added. No compensation
+ for previously-offloaded content means the estimate overshoots by however many thousands of tokens you've already archived. One big turn later and boom
+ — straight to Critical skipping Warning entirely.
+
+ ### Case 3 — "oscillation every few minutes"
+
+ All four bugs stacking:
+
+ (a) Per-round-only accumulator — savings don't carry forward, so each wave starts from scratch
+ (b) No cooldown/debounce timer — consecutive requests < 60 s apart both fire offloads
+ (c) Char-length check ≠ token-length check — XML overhead can make net gain negative or marginal
+ (d) Concurrent handler double-count risk in syncFromUsage
+
+ Result: each offload barely drops util below 90%, new messages push above 90% again within minutes → another offload → repeat indefinitely.
+
+ ────────────────────────────────────────────────────────────────────────────────
+
+ So yes, I understand: after successful offloading to IPython kernel, the system doesn't recover to NORMAL/WARNING — it gets permanently stuck
+ recommending compaction. The fix chain is straightforward once these roots are confirmed:
+
+ 1. Change setCumulativeOffloadedTokens from = to += so history compounds across rounds
+ 2. Make non-snapshot estimator aware of _cumulativeOffloadedTokens offset
+ 3. Add debouncing/cooldown between consecutive mitigation triggers (~120 s minimum based on observed cadence)
+ 4. Switch char-length validation to token-aware comparison before accepting compression success
+ 5. Ensure syncFromUsage handles concurrent writes cleanly
+
+ 1. Fix #1 ✅ DONE — Changed = to += in setCumulativeOffloadedTokens
+ 2. Fix #2 — Make non-snapshot estimator aware of cumulative offloaded delta
+ 3. Fix #3 — Add debouncing/cooldown between consecutive mitigation triggers (~120 s min)
+ 4. Fix #4 — Switch char-length validation to token-aware comparison before accepting compression success
+ 5. Fix #5 — Ensure syncFromUsage handles concurrent writes cleanly

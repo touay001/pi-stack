@@ -49,6 +49,34 @@
             "text"
           ],
           "reasoning": true
+        },
+        {
+          "_launch": true,
+          "name": "ornith1.0-35b-ud-q4",
+          "contextWindow": 32768,
+          "maxTokens": 65536,
+          "id": "ornith1.0-35b-ud-q4",
+          "input": [
+            "text"
+          ],
+          "reasoning": true
+        }
+      ]
+    },
+    "vllm": {
+      "api": "openai-completions",
+      "apiKey": "vllm",
+      "baseUrl": "http://127.0.0.1:8081/v1",
+      "models": [
+          {
+            "name": "qwen3.5-35b-int4",
+            "contextWindow": 32768,
+            "maxTokens": 8192,
+            "id": "Qwen/Qwen3.5-35B-A3B-GPTQ-Int4",
+          "input": [
+            "text"
+          ],
+          "reasoning": true
         }
       ]
     }

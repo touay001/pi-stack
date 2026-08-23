@@ -5,7 +5,7 @@
 > deterministic compaction + archive + recall, footer/widget observability
 > (tok/s · ⟳N · EOS LED · context gauge), the ported-to-prime daemon constraints,
 > and the agreed-but-unbuilt 250k virtual context stack.
-> Last updated: 2026-08-17.
+> Last updated: 2026-08-21.
 
 ## Why this exists (problem context)
 
@@ -247,8 +247,22 @@ point. Applied config:
 | model | real -c (llama-swap) | pi contextWindow | compacts at |
 |---|---|---|---|
 | ornith1.0-35b-nvfp4 | 65536 | **32768** | ~24.6k |
+| ornith1.0-35b-ud-q4 | 65536 | **32768** | ~24.6k |
 | muse-glimmer | 98304 | **49152** | ~41k |
 | qwen2.5-coder | 32768 | **16384** (was 4096: negative threshold = compact-every-response bug) | ~8k |
+
+⚠ **Drift — RESOLVED 2026-08-19:** deployed `~/.pi/agent/models.json` had nvfp4 at
+contextWindow **49152** (hand-edited) → ~24k headroom. Same-day evidence: llama-swap logs show
+`KV cache shifting is not supported for this context, disabling KV cache shifting` — so the
+fake window is the ONLY overflow protection. Deployed reverted to **32768** (40k margin).
+
+**Root cause of the no-op (traced in the 0b1bad1 build source, definitive):** Ornith-1.0-35B
+GGUFs are `general.architecture = qwen35moe` → `LLAMA_ROPE_TYPE_IMROPE` →
+`n_pos_per_embd() == 4` → `llama_kv_cache::get_can_shift()` returns false unconditionally
+(llama-kv-cache.cpp:1171). NOT fixable by cache types (f16/f16 tested — same warning),
+`--swa-full`, or flags: K-shift assumes one global position per embedding; IMROPE tracks 4.
+**Consequence: for Ornith (and any qwen35moe/imrope model), the half-window trick is the ONLY
+context-overflow protection. Never raise the fake window for these models.**
 
 `settings.json` → `"compaction": { "reserveTokens": 8192, "keepRecentTokens": 6000 }`.
 keepRecent 6000 (not default 20000): with the fake-32k window, keeping 20k would reclaim only
@@ -470,3 +484,163 @@ load at all; fixes applied on top (commit b97a9a4 + highlight fix):
 The pre-dashboard version (confirmation page-machine + FlatGrayButton floating layout,
 borderless message area) is commit `5b462d2` — fully working except the final visual
 pass. `git checkout 5b462d2 -- plasmoids/` restores it.
+
+---
+
+# Update: progress-buffer hardening (2026-08-19)
+
+Weak-points review → four fixes, applied to BOTH pi and prime copies (deployed via the
+extension symlinks — live on daemon restart):
+
+1. **Archive rotation**: `<session>.archive.jsonl` is size-capped; at
+   `PROGRESS_ARCHIVE_MAX_BYTES` (env, default 64 MiB) it rotates to `.archive.1.jsonl`, one
+   old generation kept. Dropped generations lose nothing retrievable — content lives verbatim
+   in the session JSONL cold tier, and recall searches both generations + the JSONL.
+   (Pre-fix measurement: largest archive 740 KB vs 106 MB sessions dir — JSONLs are the real
+   cold-storage footprint, not archives.)
+2. **Serialized archive writes**: rotation check + append run through a promise-queue mutex —
+   closes the two-processes-on-one-session torn-line case.
+3. **Namespaced injection**: context customType is now `pi-stack.progress_buffer` (strip filter
+   + push); a foreign extension's bare `progress_buffer` is no longer stomped. Ephemeral →
+   zero migration.
+4. **Details versioning**: tool-result details carry `v: 1`; reconstruct() accepts v-less
+   legacy entries, skips unknown future versions (empty state, never misparse).
+
+Verified by smoke test (mock ExtensionAPI, node 24 type stripping) on both copies: rotation
+boundaries, concurrent compaction serialization, recall across generations + session fallback,
+foreign customType survival, v round-trip + future-version skip — ALL PASS.
+
+---
+
+# Update: Degeneracy investigation — qwen3.6-35b walls; spec-decode instances brick after a wall (2026-08-21, REVISED same day)
+
+> ⚠ Revision: an earlier same-day version of this section concluded
+> "reasoning-budget × draft-mtp interaction, either knockout kills the
+> wall". That was overfit to a single trigger prefix and is FALSE — see
+> "Correction" below. The chunk-reader diagnosis and log-line readings
+> stand.
+
+## The false alarm
+
+Reported as "chunk-reader.ts fails with qwen3.6-35b, just prints ///////". Session JSONL
+(2026-08-20T21-01-22Z, cwd /home/akram, first session after the 07:00 boot) shows all four
+`read_file_chunk` calls on extensions/pi/context-budget/ returned CLEAN results (~8 KB each).
+The wall is the NEXT turn: the assistant message is 413 chars of pure '/' in the thinking
+channel, stopReason "aborted" (user Esc ~9 s into the stream). chunk-reader is innocent.
+The scary llama-swap log lines are downstream of the abort:
+- `recovered from upstream disconnection during streaming` — teardown of the aborted stream
+  (message is from the locally patched build; not in stock v240 / commit 6b5320d).
+- `no valid JSON data found in stream` — llama-swap's metrics parser (metrics.go
+  processStreamingResponse) found no usage/timings payload in the truncated body. Fires ONLY
+  on torn streams; benign.
+llama-server never crashed; `stop: cancel task` is the abort's cancel.
+
+## The real bug: the known '/'-wall, now cross-model
+
+`tools/degeneracy-repro/check.py -m qwen3.6-35b` → 5/5 degenerate on the captured Ornith
+trigger (pure '/' wall in reasoning_content). qwen3.6-35b = Qwen3.6-35B-A3B-UD-Q4_K_M.gguf
+on 0b1bad1. This KILLS the "NVFP4 quantization is the culprit" hypothesis from the ornith
+A/B plan — Q4_K_M walls too.
+
+## A/B single-knockouts (variants added to deployed config, hot-reloaded)
+
+- `qwen3.6-35b-nobudget` — base minus --reasoning-budget*.
+- `qwen3.6-35b-nospec` — base minus draft-mtp + ngram flags.
+
+Initial harness results (check.py, captured Ornith trigger): base 5/5 wall → both knockouts
+0/13 clean. Looked like a budget × spec interaction. IT WASN'T:
+
+## Correction — second live wall + instance bricking (2026-08-21 ~09:02)
+
+Live pi session on qwen3.6-35b-nobudget walled on turn 1 (277-char '/' thinking, aborted).
+Then probe testing revealed the instance had BRICKED: it walled on EVERYTHING afterwards,
+including bare "hello" — permanently, until model swap/restart. Journal confirms ONE
+llama-server instance (no crashes/restarts): 6 healthy generations (incl. a 6309-token
+thinking chain), then flipped mid-session and never recovered. Pre-flip outputs scanned:
+zero sub-threshold (10-29 char) repetition runs — the flip was abrupt.
+
+Fresh-instance probes then showed:
+- Bare trigger sentences ("analyse code in <path>", even "/tmp/foo/") wall 3/3 on the
+  BRICKED instance but 0/3+ on a FRESH nobudget instance — same config!
+- Fresh nobudget: clean on everything — variants 8/8, hello, Ornith trigger 0/5.
+- `nospec`: 0/13 old harness + 0/24 new probes (incl. all wall-sentence variants).
+  Never walled all day, no bricking observed.
+
+## Current model of the bug (provisional)
+
+1. Walling is prompt-dependent and knife-edge at trigger time (same bare sentence: wall or
+   clean depending on instance state/full prompt framing — pi's system prompt + tools schema
+   + jinja-rendered tool calls are part of the live trigger and absent from harness probes).
+2. Once a wall happens under spec decode (draft-mtp + ngram-mod), the RUNNING INSTANCE can
+   become permanently wall-corrupted — suspect: stateful spec/ngram module state, possibly
+   corrupted by the wall generation itself or by its mid-generation CANCEL (user abort).
+   Restart/swap is the only recovery.
+3. Every walling and bricking config today had spec decode ON. nospec (no draft-mtp, no
+   ngram module) has a perfect record. Budget/penalty knockouts move probabilities but are
+   not the root cause.
+4. Repeat penalty: restored on nobudget after the brick (the penalty-less shape is the one
+   that bricked live; causation unproven). The old claim "walls through repeat_penalty 3.0"
+   was Ornith-trigger-specific, not general.
+
+## Practical outcome (revised)
+
+- Daily driver: **qwen3.6-35b-nospec**. Perfect record today; keeps the reasoning budget
+  cap; cost is the ~2.4-2.9× spec speedup.
+- Spec variants (base, nobudget): treat as experimental. If a wall appears, the instance is
+  suspect — swap the model out and back (or restart llama-swap) before trusting output.
+- Retrying a walled pi turn re-walls AND risks bricking the instance via the abort-cancel.
+- pi entry exists for qwen3.6-35b-nospec in ~/.pi/agent/models.json (2026-08-21); nobudget
+  entry is in llama-swap config only (not added to pi — deliberate).
+
+## Open items
+
+- Isolate the brick: reproduce on demand (force a wall under spec, then probe "hello");
+  discriminate wall-generation vs abort-cancel as the corrupting event (simulate a pi-style
+  abort: streaming request, close connection mid-generation).
+- ornith1.0-35b-nobudget variant still untested; ornith-ud-q4 check still unrun.
+- Upstream material for llama.cpp: 0b1bad1 draft-mtp/ngram-mod state corruption after
+  degenerate/aborted generations. Needs the minimal repro (a bare "hello" walling on a
+  bricked instance is the dramatic form).
+- Minimal trigger corpus (8 wall-sentence variants + probe script) lived in /tmp/wall-probe.py
+  this session — persist into tools/degeneracy-repro/ if the brick chase continues.
+- The A/B variant entries live in deployed ~/.config/llama-swap/config.yaml only (repo
+  copy not synced — repo copy also still lacks qwen3.6-35b itself).
+
+## GPU-level evidence — root-cause candidate: overclocked 4070 Ti SUPER (late 2026-08-21)
+
+Kernel journal has the smoking gun, timestamped to the exact crash seconds:
+- 09:21:49 **Xid 31** (PCI:0000:2d:00, pid llama-server): MMU Fault GPC2, FAULT_PDE
+  ACCESS_TYPE_VIRT_READ @ 0x5722_10292000 — GPU read through an unmapped page.
+- 09:24:41 **Xid 13** "Graphics SM Warp Exception: Out Of Range Address" + **Xid 43**
+  (channel kill) — second crash.
+- 08:48:41 **NVRM GPU1 PM-codepath assertion ×15** (mem_mapper.c:49) — power-management
+  thrash on the SAME card, minutes before the bricking session. (~/.config/lact dir mtime
+  08:49 — something touched LACT then.)
+PCI 2d:00 = **RTX 4070 Ti SUPER** (GPU-f5be1d06), the display card holding ~1/3 of the TP
+layers. First Xids since 2026-08-19 — earlier SIGABRT eras never produced them.
+
+**/etc/lact/config.yaml overclocks exactly that card**: max_core_clock 3000 (stock boost
+~2610), gpu_clock_offsets +165, mem_clock_offsets +2500. Unstable OC explains everything:
+hard fault → Xid 31 crash ("Stream ended without finish_reason", llama-server exits,
+llama-swap auto-restarts); soft fault → garbage logits → '/' wall; a wall/abort-corrupted
+instance keeps walling ("bricked", even bare "hello") until process restart. Workload
+dependence (walls cluster on big-context chunked-read agent turns) = sustained max clocks.
+Non-determinism = marginal silicon. All the sampling-knob A/B flipping was noise over this.
+
+Unifying rule: walls, bricks, and crashes are ONE bug — GPU OOB reads on the OC'd card.
+Config knobs (budget/spec/penalty/FA) modulate timing, not cause. FA-off variant forced
+f16 KV (quantized KV requires FA on) and passed a 6-turn stress; FA-on passed its own
+8-turn stress — harness knife-edge again; the live pi workload (full system prompt + tools
+schema + streaming + long sessions) is the reliable trigger, presumably via clock/VRAM
+pressure.
+
+**Next test (needs user OK — it's their OC):** zero the 4070 Ti SUPER clock offsets in
+/etc/lact/config.yaml (or `lact cli`), restart llama-swap, re-run the live workflow
+(analyse-code prompt in pi) + stress-probe. Clean at stock clocks ⇒ OC is the root cause;
+restore or keep offsets per user's call. If it still faults at stock: driver/hardware
+suspect on that card (Ada + Blackwell mixed TP is unofficial to begin with).
+
+Tools added today: tools/degeneracy-repro/wall-probe.py (minimal trigger sentences),
+tools/degeneracy-repro/stress-probe.py (multi-turn ~15k-token code-context workload).
+Also noted: pi-reconnect-bridge.service is a dead crash-looping leftover (wants port 8080,
+held by llama-swap; restart counter 1100+) — pure log noise, candidate for disabling.

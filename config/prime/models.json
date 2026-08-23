@@ -49,6 +49,17 @@
             "text"
           ],
           "reasoning": true
+        },
+        {
+          "_launch": true,
+          "name": "ornith1.0-35b-ud-q4",
+          "contextWindow": 32768,
+          "maxTokens": 65536,
+          "id": "ornith1.0-35b-ud-q4",
+          "input": [
+            "text"
+          ],
+          "reasoning": true
         }
       ]
     }

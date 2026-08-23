@@ -1,0 +1,32 @@
+{
+  "thresholds": {
+    "warning": 0.75,
+    "critical": 0.90,
+    "recoveryLine": 0.65
+  },
+  "compression": {
+    "keepRecentMessages": 8,
+    "offloadBatchSize": 6,
+    "minCompressionCharThreshold": 200
+  },
+  "memoryPruning": {
+    "priorityThreshold": 0.35,
+    "recencyHalfLifeMinutes": 30,
+    "maxTrackedAccesses": 500
+  },
+  "toolTruncation": {
+    "minVictimTokens": 300,
+    "stubHeadChars": 800,
+    "stubTailChars": 400
+  },
+  "observability": {
+    "maxLogEntries": 200,
+    "logStateTransitions": true,
+    "logLayerActivations": true
+  },
+  "estimation": {
+    "safetyMarginPct": 0.05,
+    "tier2BufferMultiplier": 1.1
+  },
+  "modelOverrides": []
+}

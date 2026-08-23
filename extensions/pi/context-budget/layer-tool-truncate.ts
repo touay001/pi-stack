@@ -1,0 +1,136 @@
+/**
+ * Pi extension helper: Layer 3 — tool output size tracking + truncation.
+ *
+ * ARCHITECTURE.md §4.3 Layer 3: tool-heavy workflows produce bursty token
+ * spikes (code reads, diffs, JSON dumps). When the budget is tight, replace
+ * the largest historical tool results in the outgoing context with compact
+ * pointer stubs — "send only file paths or line ranges instead of full
+ * content". The agent can always re-read the source; the stub tells it where.
+ *
+ * Stateless per-call (§4.3 reversibility column: N/A): each render decides
+ * fresh, based on current pressure. Nothing is mutated in the session — the
+ * stubs only exist in the ephemeral per-request `context` view, so recovery
+ * is automatic.
+ *
+ * Stub shape mirrors the kernel extension's head/tail discipline (keep the
+ * opening and the tail where conclusions live; name the omission), so models
+ * already accustomed to that pattern read them consistently.
+ */
+import { countTokens } from "./token-counter";
+
+// ---------------------------------------------------------------------------
+// Item model
+// ---------------------------------------------------------------------------
+
+export interface ToolResultItem {
+	/** Stable identifier for the tool result message */
+	id: string;
+	/** Tool that produced it (read, grep, bash, python, …) */
+	toolName: string;
+	/** Full result text currently in context */
+	content: string;
+	/**
+	 * Re-fetch pointer rendered into the stub: file path, glob, URL, or
+	 * command. Optional — stubs without one just note the omission.
+	 */
+	sourceRef?: string;
+	/** Never truncate (e.g. the CURRENT turn's result, tiny outputs) */
+	protected?: boolean;
+}
+
+export interface TruncateOptions {
+	/** Stop once this many tokens are freed (default: truncate all eligible) */
+	tokensToFree?: number;
+	/** Results estimated smaller than this are never worth truncating */
+	minVictimTokens?: number;
+	/** Model id for counting (family ratio) */
+	modelId?: string;
+}
+
+export interface TruncateResult {
+	/** Items with `finalContent` set — pass this to the context view */
+	results: Array<ToolResultItem & { finalContent: string; truncated: boolean }>;
+	tokensFreed: number;
+	truncatedIds: string[];
+}
+
+// ---------------------------------------------------------------------------
+// Stub rendering
+// ---------------------------------------------------------------------------
+
+/** Head/tail kept inside a truncated result (chars) — matches kernel's
+ * OUT_HEAD/OUT_TAIL spirit at reduced size: these are SECONDARY results
+ * being squeezed, not the active one. */
+const STUB_HEAD_CHARS = 800;
+const STUB_TAIL_CHARS = 400;
+
+export function renderStub(item: ToolResultItem, originalTokens: number): string {
+	const pointer = item.sourceRef ? ` — re-fetch: ${item.sourceRef}` : "";
+	const omitted = item.content.length - STUB_HEAD_CHARS - STUB_TAIL_CHARS;
+
+	if (omitted <= 0) return item.content;
+
+	return (
+		`${item.content.slice(0, STUB_HEAD_CHARS)}\n\n` +
+		`… [${omitted} chars (~${originalTokens} tokens) omitted by context budget` +
+		`${pointer}; re-run the tool if you need the full output] …\n\n` +
+		`${item.content.slice(-STUB_TAIL_CHARS)}`
+	);
+}
+
+// ---------------------------------------------------------------------------
+// Truncation pass
+// ---------------------------------------------------------------------------
+
+/**
+ * Track sizes and truncate largest-first until tokensToFree is met.
+ *
+ * Ordering rationale: the biggest outputs dominate the spike; truncating one
+ * 8K-token read usually beats trimming ten small ones, and each stub keeps a
+ * pointer so signal loss is recoverable. Protected items (the current turn's
+ * result) are skipped entirely.
+ */
+export function truncateToolResults(items: ToolResultItem[], options: TruncateOptions = {}): TruncateResult {
+	const modelId = options.modelId ?? "";
+	const tokensToFree = options.tokensToFree ?? Number.POSITIVE_INFINITY;
+	const minVictimTokens = options.minVictimTokens ?? 300;
+
+	// Phase 1 — size tracking: estimate every item once.
+	const sized = items.map((item) => ({
+		item,
+		tokens: countTokens(item.content, modelId),
+	}));
+
+	// Phase 2 — pick victims: largest first, eligible only.
+	const victims = sized
+		.filter(({ item, tokens }) => !item.protected && tokens >= minVictimTokens)
+		.sort((a, b) => b.tokens - a.tokens);
+
+	const truncateSet = new Set<string>();
+	let tokensFreed = 0;
+	for (const { item, tokens } of victims) {
+		if (tokensFreed >= tokensToFree) break;
+		truncateSet.add(item.id);
+		// Stub keeps head+tail, so freed ≈ original minus stub overhead.
+		const stubChars = STUB_HEAD_CHARS + STUB_TAIL_CHARS + 160;
+		const stubTokens = countTokens("x".repeat(stubChars), modelId);
+		tokensFreed += Math.max(0, tokens - stubTokens);
+	}
+
+	// Phase 3 — render.
+	const results = sized.map(({ item, tokens }) => {
+		const truncate = truncateSet.has(item.id);
+		return {
+			...item,
+			finalContent: truncate ? renderStub(item, tokens) : item.content,
+			truncated: truncate,
+		};
+	});
+
+	return { results, tokensFreed, truncatedIds: [...truncateSet] };
+}
+
+/** Cheap aggregate for dashboards: total estimated tokens held in tool results. */
+export function totalToolResultTokens(items: ToolResultItem[], modelId = ""): number {
+	return items.reduce((acc, item) => acc + countTokens(item.content, modelId), 0);
+}

@@ -56,6 +56,12 @@ for f in "$REPO"/extensions/pi/kernel/*; do
   link_one "$f" "/home/akram/.pi/agent/extensions/kernel/$(basename "$f")"
 done
 
+echo "== Context budget sources =="
+for f in "$REPO"/extensions/pi/context-budget/*; do
+  [ -f "$f" ] || continue
+  link_one "$f" "/home/akram/.pi/agent/extensions/context-budget/$(basename "$f")"
+done
+
 echo "== SYSTEM.md =="
 link_one "$REPO/config/pi/SYSTEM.md" "/home/akram/.pi/agent/SYSTEM.md"
 

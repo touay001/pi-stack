@@ -20,5 +20,8 @@
   "compaction": {
     "reserveTokens": 8192,
     "keepRecentTokens": 6000
-  }
+  },
+  "extensions": [
+    "extensions/context-budget/index.ts"
+  ]
 }

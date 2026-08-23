@@ -33,33 +33,15 @@ PlasmoidItem {
     // QML XMLHttpRequest in plasmoids has no same-origin restriction
     readonly property string baseUrl: "http://127.0.0.1:8080"
 
+    // llama-swap.png ships at package root; resolve relative to this file
+    // (contents/ui/main.qml). Qt.resolvedUrl survives symlink installs too.
+    readonly property url iconUrl: Qt.resolvedUrl("../../llama-swap.png")
+
     // ── GPU telemetry via nvidia-smi CSV polling ────────────────────────
     readonly property int gpuCount: gpus.length
     property var gpus: []
     function gpuUpdated() {}
 
-    Plasma5Support.DataSource {
-        id: nvmlSource
-        engine: "executable"
-        connectedSources: []
-        queryInterval: 5000
-        onNewData: function(source, data) {
-            if (!data || !data.trim()) return;
-            const rows = [];
-            const lines = data.split("\n").filter(l => l.trim() !== "");
-            for (let i = 0; i < lines.length; ++i) {
-                const cols = lines[i].split(",").map(c => c.trim());
-                if (cols.length >= 9)
-                    rows.push({ index: String(i), name: cols[0], memTotalMb: parseFloat(cols[1])||0,
-                               memUsedMb: parseFloat(cols[2])||0, utilPct: parseFloat(cols[3])||0,
-                               tempC: parseFloat(cols[4])||0, gfxMhz: parseFloat(cols[5])||0,
-                               gfxMaxMhz: parseFloat(cols[6])||0, powerW: parseFloat(cols[7])||0,
-                               powerLimit: parseFloat(cols[8])||1 });
-            }
-            gpus = rows;
-            gpuUpdated();
-        }
-    }
 
     // ── state ───────────────────────────────────────────────────────────
     property var allModelIds: []
@@ -201,7 +183,7 @@ PlasmoidItem {
         onTriggered: root.refresh()
     }
 
-    Plasmoid.icon: "app://com.akram.llamaswap/llama-swap.png"
+    Plasmoid.icon: root.iconUrl
 
     // ALWAYS ActiveStatus — control surface, not status indicator (see header)
     Plasmoid.status: PlasmaCore.Types.ActiveStatus
@@ -218,7 +200,7 @@ PlasmoidItem {
         RowLayout {
             Layout.fillWidth: true
             Kirigami.Icon {
-                source: "app://com.akram.llamaswap/llama-swap.png"
+                source: root.iconUrl
                 implicitWidth: Kirigami.Units.iconSizes.smallMedium
                 implicitHeight: implicitWidth
             }

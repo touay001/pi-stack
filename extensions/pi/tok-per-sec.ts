@@ -186,6 +186,14 @@ export default function tokPerSec(pi: ExtensionAPI): void {
 
   // A compaction ticks the ⟳ counter — republish right away.
   pi.on("session_compact", (_event, ctx) => {
+    // Reset running tok/s accumulators: the session entries have been
+    // summarized/discarded, so incremental averages would be skewed by
+    // pre-compaction data that no longer exists in ctx.sessionManager.
+    lastTokS = 0;
+    totalOutputTokens = 0;
+    totalGenSeconds = 0;
+    messageCount = 0;
+    turnStart = null;
     if (refresh) refresh();
     publish(ctx);
   });

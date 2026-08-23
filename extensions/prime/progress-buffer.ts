@@ -37,7 +37,10 @@
  *      overflow-retry / llama-restart cascade on this hardware). The summary
  *      is rendered from structured state (steps + file ops + last request);
  *      everything pi would have summarized away is first appended verbatim to
- *      `<sessionFile>.archive.jsonl`. Compaction becomes an instant state
+ *      `<sessionFile>.archive.jsonl` (size-capped: past
+ *      PROGRESS_ARCHIVE_MAX_BYTES it rotates to `.archive.1.jsonl`, one old
+ *      generation kept — older content remains in the session JSONL cold
+ *      tier). Compaction becomes an instant state
  *      merge with nothing to interrupt. This is safe because of the half-window
  *      config trick: pi believes contextWindow is half the real -c, so it
  *      always compacts with tens of thousands of tokens of real headroom.
@@ -57,7 +60,7 @@
  * Loaded from ~/.pi/agent/extensions/ (auto-discovered).
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { rename, writeFile, mkdir, appendFile, readFile } from "node:fs/promises";
+import { rename, writeFile, mkdir, appendFile, readFile, stat } from "node:fs/promises";
 import { dirname } from "node:path";
 
 // ─── Data model ─────────────────────────────────────────────────────────────
@@ -75,6 +78,8 @@ interface Step {
 }
 
 interface ProgressDetails {
+	/** Details format version — bump on breaking shape changes; reconstruct() guards on it. */
+	v: 1;
 	/** Snapshot of the full state after this action — what reconstruction replays. */
 	action: string;
 	steps: Step[];
@@ -240,6 +245,35 @@ interface ArchiveEvent {
 	messages: unknown[];
 }
 
+/**
+ * Per-session archive cap. At/over the cap the current file rotates to
+ * `.archive.1.jsonl` — one old generation kept, the previous generation
+ * dropped (its content still lives verbatim in the session JSONL cold tier,
+ * so nothing retrievable is lost; recall searches both generations + the
+ * JSONL anyway). Env-tunable, default 64 MiB.
+ */
+const ARCHIVE_MAX_BYTES = (() => {
+	const n = Number(process.env.PROGRESS_ARCHIVE_MAX_BYTES);
+	return Number.isFinite(n) && n > 0 ? n : 64 * 1024 * 1024;
+})();
+
+/** Current + rotated archive paths for a session file. */
+function archivePaths(sessionFile: string): string[] {
+	return [`${sessionFile}.archive.jsonl`, `${sessionFile}.archive.1.jsonl`];
+}
+
+// Serialize archive mutations (rotation check + append). One process is
+// already sequential (the engine awaits the session_before_compact handler
+// before it proceeds); this queue guards two processes continuing the same
+// session and any future concurrency, where interleaved multi-chunk appends
+// could tear JSONL lines.
+let archiveQueue: Promise<void> = Promise.resolve();
+function enqueueArchiveWrite(job: () => Promise<void>): Promise<void> {
+	const run = archiveQueue.then(job, job);
+	archiveQueue = run.catch(() => {});
+	return run;
+}
+
 /** The subset of CompactionPreparation the summary builder needs (test-friendly). */
 interface PreparationLike {
 	tokensBefore: number;
@@ -388,13 +422,19 @@ function excerptAround(text: string, terms: string[], radius = 350): string {
 	return `${start > 0 ? "…" : ""}${text.slice(start, end)}${end < text.length ? "…" : ""}`;
 }
 
-/** Parse archive JSONL (or session JSONL) lines into flat searchable messages. */
-async function loadSearchableMessages(archivePath: string, sessionFile: string): Promise<ScoredMatch[]> {
+/**
+ * Parse archive JSONL (both generations) and session JSONL lines into flat
+ * searchable messages. Current archive first (newest discarded material),
+ * then the rotated generation, then the session file itself (cold tier,
+ * entries carry .message).
+ */
+async function loadSearchableMessages(sessionFile: string): Promise<ScoredMatch[]> {
 	const out: ScoredMatch[] = [];
 	const sources: Array<[string, string]> = [];
-	const archive = await readFile(archivePath, "utf8").catch(() => "");
-	if (archive.trim()) sources.push(["archive", archive]);
-	// Cold-tier fallback: the session file itself (entries carry .message).
+	for (const p of archivePaths(sessionFile)) {
+		const content = await readFile(p, "utf8").catch(() => "");
+		if (content.trim()) sources.push(["archive", content]);
+	}
 	const session = await readFile(sessionFile, "utf8").catch(() => "");
 	if (session.trim()) sources.push(["session", session]);
 
@@ -491,7 +531,10 @@ export default function progressBuffer(pi: ExtensionAPI): void {
 			const msg = (entry as { message?: { role?: string; toolName?: string; details?: unknown } }).message;
 			if (!msg || msg.role !== "toolResult" || msg.toolName !== "progress") continue;
 			const details = msg.details as ProgressDetails | undefined;
-			if (details && Array.isArray(details.steps)) {
+			// v undefined = pre-versioning entries (same shape as v1) — accepted.
+			// An unknown future v is skipped rather than misparsed: reconstruction
+			// degrades to empty state (re-plannable), never garbage.
+			if (details && (details.v === undefined || details.v === 1) && Array.isArray(details.steps)) {
 				steps = details.steps;
 				nextId = details.nextId ?? steps.length + 1;
 			}
@@ -543,11 +586,12 @@ export default function progressBuffer(pi: ExtensionAPI): void {
 
 		const discarded = [...preparation.messagesToSummarize, ...(preparation.turnPrefixMessages ?? [])];
 
-		// 1. Archive what pi is about to discard — append-only, best-effort.
-		//    On failure the data still lives in the session JSONL (cold tier),
-		//    and recall falls back to searching that, so we never block.
+		// 1. Archive what pi is about to discard — append-only, best-effort,
+		//    serialized and rotated past ARCHIVE_MAX_BYTES. On failure the data
+		//    still lives in the session JSONL (cold tier), and recall falls
+		//    back to searching that, so we never block.
 		try {
-			const target = `${ctx.sessionManager.getSessionFile()}.archive.jsonl`;
+			const [target, rotated] = archivePaths(ctx.sessionManager.getSessionFile());
 			const entry: ArchiveEvent = {
 				ts: nowIso(),
 				sessionId: ctx.sessionManager.getSessionId(),
@@ -555,8 +599,20 @@ export default function progressBuffer(pi: ExtensionAPI): void {
 				tokensBefore: preparation.tokensBefore,
 				messages: discarded,
 			};
-			await mkdir(dirname(target), { recursive: true });
-			await appendFile(target, `${JSON.stringify(entry)}\n`, "utf8");
+			const line = `${JSON.stringify(entry)}\n`;
+			await enqueueArchiveWrite(async () => {
+				const size = await stat(target).then(
+					(s) => s.size,
+					() => 0,
+				);
+				if (size >= ARCHIVE_MAX_BYTES) {
+					// Drop the previous generation (still in the session JSONL),
+					// promote current → rotated, start fresh.
+					await rename(target, rotated).catch(() => {});
+				}
+				await mkdir(dirname(target), { recursive: true });
+				await appendFile(target, line, "utf8");
+			});
 		} catch (err) {
 			console.error(
 				"[progress-buffer] archive append failed (session JSONL remains the cold tier):",
@@ -585,10 +641,12 @@ export default function progressBuffer(pi: ExtensionAPI): void {
 		const render = renderCompact(steps);
 		if (render === undefined) return;
 
-		// Defensive strip: if a `progress_buffer` custom message ever reaches
-		// the message list (e.g. injected by some other path and persisted),
-		// drop it so renders cannot accumulate.
-		const cleaned = event.messages.filter((m) => (m as { customType?: string }).customType !== "progress_buffer");
+		// Defensive strip: if a `pi-stack.progress_buffer` custom message ever
+		// reaches the message list (e.g. injected by some other path and
+		// persisted), drop it so renders cannot accumulate. The type is
+		// namespaced so a foreign extension using a bare "progress_buffer"
+		// customType is not stomped.
+		const cleaned = event.messages.filter((m) => (m as { customType?: string }).customType !== "pi-stack.progress_buffer");
 
 		// role "custom" projects to a user-role message in convertToLlm().
 		// display: false keeps it out of the TUI transcript. Because emitContext
@@ -596,7 +654,7 @@ export default function progressBuffer(pi: ExtensionAPI): void {
 		// LLM call re-renders from live state instead of trusting a stale copy.
 		cleaned.push({
 			role: "custom",
-			customType: "progress_buffer",
+			customType: "pi-stack.progress_buffer",
 			content: render,
 			display: false,
 			timestamp: Date.now(),
@@ -629,7 +687,7 @@ export default function progressBuffer(pi: ExtensionAPI): void {
 				action: string,
 				error?: string,
 			) => {
-				const details: ProgressDetails = { action, steps: [...steps], nextId, error };
+				const details: ProgressDetails = { v: 1, action, steps: [...steps], nextId, error };
 				// Keep tool text compact — it stays in LLM context on this branch.
 				const content = [{ type: "text" as const, text: error ? `Error: ${error}\n${text}` : text }];
 				updateStatus(ctx);
@@ -781,7 +839,7 @@ export default function progressBuffer(pi: ExtensionAPI): void {
 			const limit = Math.min(Math.max(params.limit ?? 5, 1), 10);
 
 			const sessionFile = ctx.sessionManager.getSessionFile();
-			const pool = await loadSearchableMessages(`${sessionFile}.archive.jsonl`, sessionFile);
+			const pool = await loadSearchableMessages(sessionFile);
 			if (pool.length === 0) {
 				return { content: [{ type: "text", text: "Nothing archived yet for this session." }] };
 			}
