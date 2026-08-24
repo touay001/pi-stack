@@ -1,8 +1,0 @@
-{
-    "description": "LlamaSwap system tray manager",
-    "name": "llama-swap",
-    "packageFormatVersion": 1,
-    "pluginType": "toolbox",
-    "version": "0.1.0",
-    "website": ""
-}
