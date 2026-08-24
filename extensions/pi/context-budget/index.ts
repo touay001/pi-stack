@@ -543,7 +543,7 @@ export default function contextBudget(pi) {
 			properties: {
 				query: { type: "string", description: "Case-insensitive substring matched against entry ids, roles, and content" },
 				id: { type: "string", description: "Exact ledger entry id (e.g. toolResult-1787465967929) — takes precedence over query" },
-				limit: { type: "number", description: "Max entries to return, 1–10 (default 3; most recent matches first)" },
+				limit: { type: "number", description: "Max entries to return, 1–10 (default 3; most recent matches first). Each entry body is capped at ~4k chars and the full response stays within a ~12k-char budget." },
 			},
 		} as const,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -587,11 +587,18 @@ export default function contextBudget(pi) {
 			let total = 0;
 			for (const e of matches) {
 				const body = typeof e.content === "string" ? e.content : JSON.stringify(e.content);
-				const capped = total + body.length > TOTAL_CAP || body.length > PER_ENTRY_CAP
-					? body.slice(0, PER_ENTRY_CAP) + "\n…[truncated — narrow the query, fetch by id, or query the kernel variable for the rest]"
-					: body;
-				total += capped.length;
-				parts.push(`\n### ${e.id} (${e.role})\n${capped}`);
+				// Per-entry cap applies only when the body actually exceeds it — never truncate
+				// clean content just because we're still under the total budget.
+				if (body.length > PER_ENTRY_CAP && total + PER_ENTRY_CAP <= TOTAL_CAP) {
+					total += PER_ENTRY_CAP;
+					parts.push(`\n### ${e.id} (${e.role})\n${body.slice(0, PER_ENTRY_CAP)} …[truncated — narrow the query, fetch by id, or query the kernel variable for the rest]`);
+				} else if (total + body.length <= TOTAL_CAP) {
+					total += body.length;
+					parts.push(`\n### ${e.id} (${e.role})\n${body}`);
+				} else {
+					// Total budget spent — stop emitting further entries.
+					break;
+				}
 			}
 			parts.push("\nℹ️ Entries containing `{$blob: path}` reference raw binary payloads (images) stored at those paths — read them with the python tool if needed.");
 			return { content: [{ type: "text", text: parts.join("\n") }] };
