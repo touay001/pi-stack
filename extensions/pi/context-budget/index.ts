@@ -583,6 +583,18 @@ export default function contextBudget(pi) {
 				};
 			}
 
+			// Never truncate an open <thinking> block — emitting a malformed reasoning tag can
+			// break output-schema parsing for MoE/thinking models (e.g. 16k-token turns). This guard
+			// keeps the recall payload well-formed by never slicing inside unclosed thinking blocks.
+			const thinkUnbalanced = (body, limit) => {
+				let depth = 0;
+				for (const m of body.matchAll(/<thinking\b[^>]*>|<\/thinking>/gi)) {
+					if (m.index >= limit) break; // stop at the cut boundary
+					if (!m[0].startsWith("</")) depth++; else depth--;
+				}
+				return depth > 0; // inside an unclosed thinking block = unsafe to slice
+			};
+
 			const parts = [`Recalled ${matches.length} of ${entries.length} ledger entries${params.query ? ` (query: "${params.query}")` : ""}:`];
 			let total = 0;
 			for (const e of matches) {
@@ -590,8 +602,16 @@ export default function contextBudget(pi) {
 				// Per-entry cap applies only when the body actually exceeds it — never truncate
 				// clean content just because we're still under the total budget.
 				if (body.length > PER_ENTRY_CAP && total + PER_ENTRY_CAP <= TOTAL_CAP) {
-					total += PER_ENTRY_CAP;
-					parts.push(`\n### ${e.id} (${e.role})\n${body.slice(0, PER_ENTRY_CAP)} …[truncated — narrow the query, fetch by id, or query the kernel variable for the rest]`);
+					// Only slice when it won't split an open <thinking> block. Emitting a malformed
+					// reasoning tag can break output-schema parsing for MoE/thinking models — so if the
+					// per-entry cap would cut mid-thought, emit the full body instead of truncating.
+					if (!thinkUnbalanced(body, PER_ENTRY_CAP)) {
+						total += PER_ENTRY_CAP;
+						parts.push(`\n### ${e.id} (${e.role})\n${body.slice(0, PER_ENTRY_CAP)} …[truncated — narrow the query, fetch by id, or query the kernel variable for the rest]`);
+					} else {
+						total += body.length;
+						parts.push(`\n### ${e.id} (${e.role})\n${body}`);
+					}
 				} else if (total + body.length <= TOTAL_CAP) {
 					total += body.length;
 					parts.push(`\n### ${e.id} (${e.role})\n${body}`);
