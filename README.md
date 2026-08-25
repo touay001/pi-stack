@@ -77,6 +77,51 @@ host:
 ./scripts/install.sh --configs   # + restore configs/llama-swap/systemd (backs up first)
 ```
 
+### Production release (self-contained bundle)
+
+`scripts/pack-prod.sh` builds a **pinned, self-contained copy** of just the extensions — no venvs,
+no `node_modules`, no `.git`. This is what you ship to another machine or archive as a restore point.
+It is deterministic: packing the same tree twice yields a byte-identical manifest (`MANIFEST.sha256`).
+
+**Build it (source host):**
+
+```sh
+./scripts/pack-prod.sh                 # → dist/packaged-YYYYmmdd-HHMMSS/ + MANIFEST.sha256
+```
+
+The bundle contains only:
+
+- `context-budget/` — everything except `node_modules` (Node runtime is installed at the target)
+- `kernel/` — only `.ts`, `.md`, `requirements.txt`; **no venv** (deps install at target via uv)
+- `MANIFEST.sha256` — sha256 of every file, plus the pinned git HEAD and packed-at timestamp
+
+**Ship & verify (target host):** transfer the whole directory as one tarball — bundle dir **and** its
+`MANIFEST.sha256`. Verify before trusting it; this catches corruption in transit or tampering.
+A mismatch aborts with exit code 1 and installs nothing:
+
+```sh
+tar -xzf pi-stack-prod.tar.gz -C /tmp/pi-stack   # example: unpack somewhere on the target
+cd /tmp/pi-stack
+PROD_OUT="$PWD" ./pack-prod.sh verify            # OK — all N files match the manifest
+```
+
+**Install it:** extract, then run the normal installer so extensions land in the live agent dirs and
+the iKernel venv is created from `requirements.txt`. The bundle is a plain directory tree (not
+symlinked into place by the installer) — the installer relinks from wherever you unpack it:
+
+```sh
+cd /tmp/pi-stack
+./scripts/install.sh --venv                      # symlinks extensions + recreates kernel venv
+./scripts/install.sh --configs                   # (+ restore llama-swap/systemd; backs up first)
+```
+
+Because deps install at target, the same tarball works on any host with Python 3 + uv (and Node for
+`context-budget`'s runtime). Install context-budget's Node deps before its tools can run:
+
+```sh
+cd /tmp/pi-stack/context-budget && npm install   # node_modules was excluded from the bundle
+```
+
 ## Manual model unload
 
 `globalTTL: 0` — llama-swap NEVER auto-unloads (idle-unload → reload re-init triggers the

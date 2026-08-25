@@ -10,16 +10,17 @@ import {
 	safeSessionKey,
 	readLedgerEntries,
 	estimateMessageTokens,
+	markRecalled,
 } from "./layer-kernel-offload";
+import * as observability from "./observability";
 import { getSharedSidecarClient } from "../kernel/sidecar-client";
 
 import { promises as fsp } from "node:fs";
 import * as path from "path";
 
+// Thresholds (warning / critical / recovery line / mitigation target) live in
+// config.ts — single source of truth; the manager resolves them per model at construction.
 export const CONFIG = {
-	CRITICAL_UTILIZATION: 0.82,
-	WARNING_UTILIZATION: 0.70,
-	RECOVERY_UTILIZATION: 0.45,
 	KEEP_RECENT_ON_OFFLOAD: 6,
 	// Layer 4 runs in waves until the deficit clears; cap prevents runaway loops
 	MAX_OFFLOAD_WAVES: 8,
@@ -35,9 +36,21 @@ export const CONFIG = {
 	// attention-scattering every call and grew 2 rows per call)
 	MANIFEST_MAX_ROWS: 20,
 	// Output re-clamp (see before_provider_request hook below)
-	OUTPUT_TOKEN_FLOOR: 2048,
-	OUTPUT_TOKEN_CAP: 8192,
+	// Output re-clamp (see before_provider_request hook below).
+	// OUTPUT_TOKEN_FLOOR is the max_tokens floor: whenever pi's clamp lands
+	// BELOW this on ANY turn we raise it to a safe allowance. Raised from 2048
+	// so ordinary long-output turns are protected, not just post-offload ones.
+	OUTPUT_TOKEN_FLOOR: 4096,
+	// Upper bound for the re-clamped value; raised from 8192 so big-output
+	// turns (file writes, long reasoning) aren't themselves truncated again.
+	OUTPUT_TOKEN_CAP: 16384,
 	OUTPUT_SAFETY_TOKENS: 2048,
+	// Correction factor applied to chars/4 when estimating payload size.
+	// The token estimator has a known positive bias (+~15-25%, per DESIGN doc §2);
+	// without this we under-provide `available` and falsely report "genuinely full",
+	// which surfaces as random "Response was truncated" on near-full turns.
+	// 1.0 = disabled (original behavior); ~0.90 counters the over-estimate bias.
+	PROMPT_ESTIMATE_CORRECTION: 0.9, // experiment — revert to 1.0 if it causes overrun
 };
 
 /** Manifest messages use a dedicated type — progress-buffer.ts defensively strips
@@ -212,7 +225,7 @@ function applyMemoryPruning(messages, prunedIds) {
  *  once per process. */
 	let sidecarBootStarted = false;
 	/** Re-clamp fires every request while pi's estimate stays stale — warn once. */
-	let reClampLogged = false;
+	const reClampSeen = new Set<string>(); // session ids already diagnosed for a re-clamp (keeps the log tidy)
 
 async function syncEntriesToKernel(client, varName, entries, ctx) {
 	const code = `${varName} = ${JSON.stringify(entries)}`;
@@ -250,14 +263,17 @@ async function refreshIPythonContextStore(sessionId, ctx) {
 		// `varName[index]` references stay valid.
 		const shown = entries.slice(-CONFIG.MANIFEST_MAX_ROWS);
 		const hidden = entries.length - shown.length;
+		// H1: offloaded content (bash pipelines, code) may contain `|` or backticks,
+		// which would corrupt the markdown table — escape them in every cell.
+		const escapeCell = (s: string) => s.replace(/([|`])/g, "\\$1");
 		shown.forEach((e, idx) => {
 			const absoluteIndex = hidden + idx;
 			// Ledger content may be an object (serialized content blocks) — coerce to string first.
 			const gistSource = typeof e.text === "string" ? e.text
 				: typeof e.content === "string" ? e.content
 				: JSON.stringify(e.content ?? e);
-			const gistSummary = gistSource.substring(0, 50).replace(/\n/g, " ") + "...";
-			manifestLines += `| \`${varName}[${absoluteIndex}]\` | ${e.role?.toUpperCase() || "UNKNOWN"} turn trace — ${gistSummary} | 🔒 Immutable Memory Node |\n`;
+			const gistSummary = escapeCell(gistSource.substring(0, 50).replace(/\n/g, " ")) + "...";
+			manifestLines += `| \`${varName}[${absoluteIndex}]\` | ${escapeCell(e.role?.toUpperCase() || "UNKNOWN")} turn trace — ${gistSummary} | 🔒 Immutable Memory Node |\n`;
 		});
 		if (hidden > 0) {
 			manifestLines += `| … | **+${hidden} earlier entries omitted** — recover with \`budget.recall\` (text/id search) | 📦 deeper archive |\n`;
@@ -359,7 +375,7 @@ export default function contextBudget(pi) {
 			viewTokens,
 		);
 
-		let dynamicDeficit = Math.max(0, adjustedTokens - Math.floor(CONFIG.RECOVERY_UTILIZATION * manager.effectiveCapacity));
+		let dynamicDeficit = Math.max(0, adjustedTokens - manager.mitigationTargetLine);
 		const newlyArchived = [];
 
 		// ── Mitigation is DEFICIT-driven, not state-driven ─────────────────
@@ -397,6 +413,13 @@ export default function contextBudget(pi) {
 					}
 					applyToolTruncations(workingMessages, finalById);
 					dynamicDeficit -= tr.tokensFreed;
+					observability.recordFallbackActivation({
+						sessionId,
+						layerNumber: 1,
+						layerName: "tool-truncate",
+						reason: "over mitigation target line — stubbing eligible tool results",
+						tokensSaved: tr.tokensFreed,
+					});
 				}
 			}
 
@@ -408,6 +431,13 @@ export default function contextBudget(pi) {
 					if (pr.pruned.length > 0) {
 						workingMessages = applyMemoryPruning(workingMessages, new Set(pr.pruned.map((p) => p.id)));
 						dynamicDeficit -= pr.tokensFreed;
+						observability.recordFallbackActivation({
+							sessionId,
+							layerNumber: 2,
+							layerName: "memory-prune",
+							reason: `secondary reduction — deficit ${Math.max(0, dynamicDeficit)} tokens after tool truncation`,
+							tokensSaved: pr.tokensFreed,
+						});
 					}
 				}
 			}
@@ -425,6 +455,13 @@ export default function contextBudget(pi) {
 					newlyArchived.push(...workingMessages.filter((m) => offload.archivedIds.has(stableMsgId(m) ?? UNTRACKED_MSG)));
 					workingMessages = workingMessages.filter((m) => !offload.archivedIds.has(stableMsgId(m) ?? UNTRACKED_MSG));
 					dynamicDeficit -= offload.tokensRemoved;
+					observability.recordFallbackActivation({
+						sessionId,
+						layerNumber: 4,
+						layerName: "kernel-offload",
+						reason: `wave ${wave + 1} — deficit not cleared by L1/L2`,
+						tokensSaved: offload.tokensRemoved,
+					});
 
 					console.info(`[context-budget] Layer 4 wave ${wave + 1}: archived ${offload.archivedIds.size} turns (~${offload.tokensRemoved} tokens), deficit now ${Math.max(0, dynamicDeficit)}`);
 				}
@@ -435,7 +472,10 @@ export default function contextBudget(pi) {
 		// Re-inject RAG pointers whenever the ledger is non-empty — not only
 		// during mitigation. Turns filtered from the prompt view without their
 		// pointer table would be silent data loss.
-		const ledgerNow = newlyArchived.length > 0 ? getOffloadedIds(sessionId) : archivedSoFar;
+		// H3-lite/M5: no disk round-trip here — offloadStaleTurns already reported exactly which ids it appended (deduped against the live ledger at wave time), so this union equals a fresh read of the file.
+		const ledgerNow = newlyArchived.length > 0
+			? new Set<string>([...archivedSoFar, ...newlyArchived.flatMap((m) => { const id = stableMsgId(m); return id ? [id] : []; })])
+			: archivedSoFar;
 		if (ledgerNow.size > 0 && workingMessages.length > 0) {
 			const manifestHeaderMarkdown = await refreshIPythonContextStore(sessionId, ctx);
 			if (manifestHeaderMarkdown) {
@@ -475,42 +515,50 @@ export default function contextBudget(pi) {
 	// before completion"). The actual trimmed prompt has plenty of room.
 	//
 	// This hook re-clamps from the REAL request payload whenever pi's clamp
-	// has collapsed below the floor AND our offload ledger is non-empty.
-	// Self-healing: once a response succeeds, its usage re-anchors pi's
-	// estimate and this becomes a no-op.
+	// has collapsed below our floor — on ANY turn (not just right after an
+	// offload). Self-healing: once a response succeeds, its usage re-anchors
+	// pi's estimate and this becomes a no-op.
 	pi.on("before_provider_request", (event, ctx) => {
 		const payload = event?.payload;
 		if (!payload || !Array.isArray(payload.messages)) return;
 
 		const sessionId = ctx?.sessionManager?.getSessionId?.();
-		if (!sessionId || getOffloadedIds(sessionId).size === 0) return; // no trim → pi's clamp is right
+		if (!sessionId) return; // no session context — leave pi's clamp untouched
 
 		const field = typeof payload.max_tokens === "number" ? "max_tokens"
 			: typeof payload.max_completion_tokens === "number" ? "max_completion_tokens"
 			: null;
-		if (!field || payload[field] >= CONFIG.OUTPUT_TOKEN_FLOOR) return;
+		if (!field) return; // no output-token field in this request → nothing to clamp
+
+		// Fire whenever pi's clamp lands below our floor, on ANY turn — not just
+		// after an offload. This covers ordinary long-output turns that would
+		// otherwise be truncated by pi's stale usage anchor.
+		if (payload[field] >= CONFIG.OUTPUT_TOKEN_FLOOR) return; // above the floor — leave alone
 
 		const window = ctx.model?.contextWindow ?? 0;
-		if (window <= 0) return;
+		if (window <= 0) return; // no known window → can't safely recompute
 
 		// Estimate the prompt we are ACTUALLY sending (chars/4 over the payload).
 		let chars = JSON.stringify(payload.messages).length;
 		if (Array.isArray(payload.tools)) chars += JSON.stringify(payload.tools).length;
 		if (typeof payload.system === "string") chars += payload.system.length;
-		const promptEstimate = Math.ceil(chars / 4);
+		// Apply the inflation-correction factor so an over-estimated prompt
+		// doesn't eat into real output headroom (see PROMPT_ESTIMATE_CORRECTION).
+		const promptEstimate = Math.ceil((chars / 4) * CONFIG.PROMPT_ESTIMATE_CORRECTION);
 
 		const available = window - promptEstimate - CONFIG.OUTPUT_SAFETY_TOKENS;
 		if (available <= 0) return; // genuinely full — pi's clamp stands
 
 		const fixed = Math.floor(Math.min(CONFIG.OUTPUT_TOKEN_CAP, available));
-		if (fixed <= payload[field]) return;
+		if (fixed <= payload[field]) return; // no real gain → leave alone
 
-		if (!reClampLogged) {
-			reClampLogged = true;
-			console.warn(
-				`[context-budget] Re-clamping ${field} ${payload[field]} → ${fixed} ` +
-				`(pi's clamp used the stale pre-offload estimate; actual prompt ≈ ${promptEstimate} tokens; ` +
-				`further re-clamps will be silent)`,
+		// Diagnostic: one short per-session note so the re-clamp is visible
+		// during diagnosis without spamming every long-output turn.
+		if (!reClampSeen.has(sessionId)) {
+			reClampSeen.add(sessionId);
+			console.log(
+				`[context-budget] Re-clamped ${field} ${payload[field]} → ${fixed} ` +
+				`(pi's clamp <${CONFIG.OUTPUT_TOKEN_FLOOR}; actual prompt ≈ ${promptEstimate} tokens; window ${window})`,
 			);
 		}
 		return { ...payload, [field]: fixed };
@@ -582,6 +630,10 @@ export default function contextBudget(pi) {
 					}],
 				};
 			}
+
+			// Compaction-aware recall (§recall-hot): these entries were just re-fetched and are
+			// actively in use — hold their original turns out of offload victim selection until they age past HOT_TTL_MS (see layer-kernel-offload).
+			markRecalled(sessionId, matches.map((m) => String(m.id)));
 
 			// Never truncate an open <thinking> block — emitting a malformed reasoning tag can
 			// break output-schema parsing for MoE/thinking models (e.g. 16k-token turns). This guard

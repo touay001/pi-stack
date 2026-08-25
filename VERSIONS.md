@@ -2,21 +2,21 @@
 
 _Regenerate after any upgrade: `./scripts/collect-versions.sh`_
 
-Captured: 2026-08-17T18:15:40+10:00
+Captured: 2026-08-25T03:02:55+10:00
 
 ## Host
 | Component | Version |
 |---|---|
 | OS | CachyOS |
-| Kernel | 7.1.8-1-cachyos |
+| Kernel | 7.2.0-1-cachyos |
 | GPU | NVIDIA GeForce RTX 5060 Ti + NVIDIA GeForce RTX 4070 Ti SUPER |
 | NVIDIA driver | 610.57.04 |
 
 ## Core stack
 | Component | Version | Path / note |
 |---|---|---|
-| pi (coding agent) | 0.84.2 | ~/.local/lib/node_modules/@earendil-works/pi-coding-agent |
-| prime-agent | 0.7.1 | /usr/local/lib/node_modules/prime-agent (same engine as pi) |
+| pi (coding agent) | 0.84.3 | ~/.local/lib/node_modules/@earendil-works/pi-coding-agent |
+| prime-agent | 0.8.0 | /usr/local/lib/node_modules/prime-agent (same engine as pi) |
 | node | v24.11.1 | |
 | llama-swap | version: v240 (6b5320d), built at 2026-07-15T01:08:41Z | ~/.local/bin/llama-swap, systemd --user unit |
 | python (system) | Python 3.14.7 | |
@@ -61,6 +61,7 @@ qwen2.5-coder              qwen2.5-coder-3b-instruct-q4_k_m.gguf                
 muse-glimmer               muse-glimmer-30B-kquant-17gb.gguf                    -c 98304  fa
 ornith1.0-35b-nvfp4        ornith-1.0-35b-NVFP4-MTP.gguf                        -c 65536  nofa
 ornith1.0-35b-nvfp4-nospec ornith-1.0-35b-NVFP4-MTP.gguf                        -c 65536  nofa
+ornith1.0-35b-ud-q4        Ornith-1.0-35B-UD-Q4_K_XL.gguf                       -c 65536  nofa,ud
 ```
 
 ## llama-server build
@@ -82,3 +83,4 @@ built with GNU 16.1.1 for Linux x86_64
 | contextWindow · muse-glimmer | 49152 (maxTokens 98304) | 49152 (maxTokens 98304) |
 | contextWindow · ornith1.0-35b-nvfp4 | 32768 (maxTokens 65536) | 32768 (maxTokens 65536) |
 | contextWindow · ornith1.0-35b-nvfp4-nospec | 32768 (maxTokens 65536) | 32768 (maxTokens 65536) |
+| contextWindow · ornith1.0-35b-ud-q4 | 32768 (maxTokens 65536) | 32768 (maxTokens 65536) |

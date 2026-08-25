@@ -61,7 +61,7 @@ that the whole virtual-context design depends on. Don't skip it.
 
 ```sh
 npm install -g @earendil-works/pi-coding-agent   # pi 0.84.x
-sudo npm install -g prime-agent                   # 0.7.x (same engine, own CLI)
+sudo npm install -g prime-agent                   # 0.8.x (same engine, own CLI)
 ```
 
 Both CLIs read `~/.pi/agent/` and `~/.prime/agent/` — already populated by step 3.

@@ -131,8 +131,14 @@ export function offloadStaleTurns(
 
     // ── Protect the recent window (in UNITS, not messages) ────────────────
     const stale = candidates.slice(0, Math.max(0, candidates.length - keepRecent));
-    // Oldest-first: stale history is the least relevant and safest to move.
-    const batch = stale.slice(0, OFFLOAD_BATCH);
+
+    // Compaction-aware recall (§recall-hot): turns whose content was just re-fetched via budget.recall are "hot" until they age out of the recent window (HOT_TTL_MS). Re-archiving them immediately would thrash — retrieve → truncate → retrieve again. They stay out of victim selection; everything else is oldest-first, as before.
+    const hotIds = getHotRecalledIds(sessionId);
+    const isHotUnit = (u: { startIdx:number; endIdx:number; size:number; ids:string[] }) => u.ids.some((id) => hotIds.has(id));
+    const batch = stale.filter((u) => !isHotUnit(u)).slice(0, OFFLOAD_BATCH);
+    if (stale.length > 0 && hotIds.size > 0 && batch.length < Math.min(stale.length, OFFLOAD_BATCH)) {
+        console.info(`[context-budget] offload wave: recall-hot protection held ${Math.min(stale.length, OFFLOAD_BATCH) - batch.length} unit(s)`);
+    }
 
     const archivedIds = new Set<string>();
     let totalTokens = 0;
@@ -145,7 +151,7 @@ export function offloadStaleTurns(
         const key = safeSessionKey(sessionId);
         const file = pathModule.join(dir, `${key}.jsonl`);
         const blobDir = pathModule.join(dir, `${key}-blobs`);
-        const existingIds = readLedgerIds(file);
+        const existingIds = loadLedger(file).ids; // cache-aware (H3-lite/M5): one stat() gates reuse
         const payloadLines: string[] = [];
         for (const b of batch) {
             for (let k = b.startIdx; k < b.endIdx; k++) {
@@ -173,9 +179,7 @@ export function offloadStaleTurns(
                 }));
             }
         }
-        if (payloadLines.length > 0) {
-            fs.appendFileSync(file, payloadLines.join('\n') + '\n', { encoding:"utf-8" });
-        }
+        appendLedgerEntries(file, payloadLines);
     } catch (err) {
         // Best-effort by design (must not block the request) — but never
         // SILENT: fs failures must be distinguishable from success (M3).
@@ -253,29 +257,106 @@ function serializeForLedger(m: AgentMessage, onBlob?: (data: string) => string):
     }
 }
 
-function readLedgerIds(file: string): Set<string> {
-    const existingIds = new Set<string>();
-    try {
-        if (fs.existsSync(file)) {
-            const data = fs.readFileSync(file, "utf8");
-            const lines = data.trim().split("\n").slice(-2000);
-            for (const line of lines) {
-                if (!line) continue;
-                try {
-                    const obj = JSON.parse(line);
-                    if (obj.id) existingIds.add(obj.id);
-                } catch {}
+// ── Ledger read cache (H3-lite / M5 fix) ───────────────────────────────
+// The ledger JSONL sits on the hot path of EVERY LLM call — prompt-view
+// filtering, Living Manifest refresh and footer status previously each did a
+// full re-read + per-line parse from disk (~ms every time). A single stat()
+// syscall (µs) now gates reuse: unchanged mtime+size → cached snapshot;
+// changed → one pass rebuilds both structures. The size key catches appends
+// within the same-millisecond granularity, so invalidation is correct even
+// when two waves land in the same tick.
+// Snapshot `ids`/`entries` must be treated as READ-ONLY by callers — public
+// functions hand out fresh wrappers per call to preserve today's isolation
+// semantics (callers may hold results across calls).
+
+export const OFFLOAD_DIR = "/tmp/pi_offload";
+
+/** Ledger file for a session (flat JSONL, one line per archived message). Exported so tests/tools can locate it without duplicating path logic. */
+export function ledgerPathForSession(sessionId: string): string {
+    return pathModule.join(OFFLOAD_DIR, `${safeSessionKey(sessionId)}.jsonl`);
+}
+
+interface LedgerSnapshot { mtimeMs: number; size: number; ids: Set<string>; entries: Array<Record<string, unknown>> }
+const ledgerCache = new Map<string, LedgerSnapshot>();
+const EMPTY_LEDGER: LedgerSnapshot = { mtimeMs: -1, size: 0, ids: new Set(), entries: [] };
+
+function parseLedgerData(data: string): Pick<LedgerSnapshot, "ids" | "entries"> {
+    const ids = new Set<string>();
+    const entries: Array<Record<string, unknown>> = [];
+    for (const line of data.split("\n")) {
+        if (!line.trim()) continue;
+        try {
+            const obj = JSON.parse(line);
+            // No 2000-line cap here — the old slice made sessions with >2000
+            // archived entries stop deduping/filtering their oldest ones (M5).
+            // The snapshot is built once per file CHANGE, not per call.
+            if (obj && typeof obj === "object" && obj.id) {
+                entries.push(obj);
+                ids.add(String(obj.id));
             }
+        } catch { /* torn tail line from a crash — skipped; re-archived next wave */ }
+    }
+    return { ids, entries };
+}
+
+/**
+ * Append JSONL lines to a session ledger, with a torn-tail guard:
+ *
+ * A crash mid-write can leave the file's last line unterminated. Without
+ * intervention our first new entry would glue onto that partial line and BOTH
+ * become permanently unparseable (JSON.parse is all-or-nothing per line). We
+ * read one byte from EOF; if it isn't "\n" we prepend a newline so the torn
+ * tail terminates cleanly on its own line. Its id then falls out of dedup,
+ * which re-archives any affected message on this wave — self-healing, no data loss.
+ *
+ * Exported (not just internal) so tests exercise the exact production write path.
+ */
+export function appendLedgerEntries(file: string, payloadLines: string[]): void {
+    if (payloadLines.length === 0) return;
+    let prefix = "";
+    try {
+        const st = fs.statSync(file);
+        if (st.size > 0) { // torn-tail guard — see doc above
+            const tail = Buffer.alloc(1); // single byte from EOF: is the last line terminated?
+            const fd = fs.openSync(file, "r");
+            try { fs.readSync(fd, tail, 0, 1, st.size - 1); } finally { fs.closeSync(fd); }
+            if (tail[0] !== 0x0a) prefix = "\n";
         }
-    } catch {}
-    return existingIds;
+    } catch { /* file absent — fresh append, nothing to terminate */ }
+    fs.appendFileSync(file, prefix + payloadLines.join('\n') + '\n', { encoding: "utf-8" });
+    ledgerCache.delete(file); // invalidate so the next read re-parses with the new tail — also guards same-mtime+size appends
+}
+
+/** Load (or reuse) the parsed snapshot for `file`. Never throws: file absent → empty snapshot (silent); read/parse failure → warn + drop cache entry so the next call retries fresh. */
+function loadLedger(file: string): LedgerSnapshot {
+    let st: fs.Stats | null = null;
+    try {
+        st = fs.statSync(file); // throws ENOENT when absent — normal for never-offloaded sessions
+    } catch {
+        ledgerCache.delete(file);
+        return EMPTY_LEDGER;
+    }
+    const cached = ledgerCache.get(file);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached; // hot path: one stat, no I/O parse
+    try {
+        const data = fs.readFileSync(file, "utf8");
+        const snap: LedgerSnapshot = { mtimeMs: st.mtimeMs, size: st.size, ...parseLedgerData(data) };
+        if (ledgerCache.size >= 16) ledgerCache.clear(); // crude eviction — sessions are few; a rebuild is one pass anyway
+        ledgerCache.set(file, snap);
+        return snap;
+    } catch (err) {
+        console.warn(`[context-budget] ledger read failed: ${err instanceof Error ? err.message : String(err)}`);
+        ledgerCache.delete(file); // don't fall back to a stale snapshot — contents may have been truncated/corrupted
+        return EMPTY_LEDGER;
+    }
 }
 
 /**
  * Retrieve the set of all message IDs that have been offloaded for the current session.
  */
 export function getOffloadedIds(sessionId: string): Set<string> {
-    return readLedgerIds(pathModule.join("/tmp/pi_offload", `${safeSessionKey(sessionId)}.jsonl`));
+    // Fresh wrapper per call — callers may hold it across calls; the snapshot stays shared internally.
+    return new Set(loadLedger(ledgerPathForSession(sessionId)).ids);
 }
 
 /**
@@ -283,20 +364,38 @@ export function getOffloadedIds(sessionId: string): Set<string> {
  * Used by the Living Manifest refresh and the budget.recall tool.
  */
 export function readLedgerEntries(sessionId: string): Array<Record<string, unknown>> {
-    // Uses top-level ESM imports
-    const file = pathModule.join("/tmp/pi_offload", `${safeSessionKey(sessionId)}.jsonl`);
-    const entries: Array<Record<string, unknown>> = [];
-    try {
-        if (!fs.existsSync(file)) return entries;
-        for (const line of fs.readFileSync(file, "utf8").split("\n")) {
-            if (!line.trim()) continue;
-            try {
-                const obj = JSON.parse(line);
-                if (obj && typeof obj === "object" && obj.id) entries.push(obj);
-            } catch { /* torn tail line from a crash — skipped; re-archived next wave */ }
-        }
-    } catch (err) {
-        console.warn(`[context-budget] ledger read failed: ${err instanceof Error ? err.message : String(err)}`);
+    // Shallow copy — structural isolation; element objects are shared (treat as immutable).
+    return loadLedger(ledgerPathForSession(sessionId)).entries.slice();
+}
+
+/** Drop the cached snapshot for a session's ledger. Call after writing to the file so subsequent reads re-parse with the new tail. */
+export function invalidateLedgerCache(sessionId: string): void {
+    ledgerCache.delete(ledgerPathForSession(sessionId));
+}
+
+// ── Recall-hot set (compaction-aware recall / §recall-hot) ────────────────
+// When budget.recall returns a ledger entry, that content has just been paid for and is actively in use. Its original turn may re-enter the prompt view later — state-machine relaxation to NORMAL (§4.3 reversibility), or torn-tail recovery dropping its id from dedup — and immediately re-archiving it would thrash: retrieve → truncate → retrieve again. So recalled ids are marked "hot" here, excluded from offload victim selection, until they age out of the recent window; HOT_TTL_MS approximates that window (we can't read pi's internal recency directly).
+// Ids must be stableMsgId values — the same id space as ledger entries and unit.ids.
+
+export const HOT_TTL_MS = 15 * 60_000;
+const recalledHot = new Map<string, number>(); // `${sessionId}::${msgId}` → last-recalled-at epoch ms
+
+/** Mark message ids as just-recalled (recall-hot) for `sessionId`. Called by the budget.recall tool after a successful fetch. */
+export function markRecalled(sessionId: string, ids: readonly string[], ts: number = Date.now()): void {
+    const prefix = `${sessionId}::`;
+    for (const id of ids) if (id) recalledHot.set(prefix + id, ts);
+    // Keep the map bounded across long-lived sessions — prune with the same clock as the mark.
+    for (const [key, t] of recalledHot) if (ts - t > HOT_TTL_MS) recalledHot.delete(key);
+}
+
+/** Ids currently recall-hot for `sessionId` (within HOT_TTL_MS). Expired entries are dropped on read. */
+export function getHotRecalledIds(sessionId: string, now: number = Date.now()): Set<string> {
+    const prefix = `${sessionId}::`;
+    const hot = new Set<string>();
+    for (const [key, t] of recalledHot) {
+        if (!key.startsWith(prefix)) continue; // session isolation — never leak another session's recency state
+        if (now - t > HOT_TTL_MS) { recalledHot.delete(key); continue; } // aged out of the recent window → protection expires
+        hot.add(key.slice(prefix.length));
     }
-    return entries;
+    return hot;
 }

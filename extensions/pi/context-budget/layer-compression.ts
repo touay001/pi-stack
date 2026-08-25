@@ -1,6 +1,12 @@
 /**
  * Pi extension helper: Layer 1 — Multi-Level Summarization Engine.
  *
+ * STATUS (audit): implemented but DORMANT. `compressSources` / `compressOne`
+ * / `pickCompressionTier` are real, working exports, but index.ts's cascade
+ * never calls them at runtime — only the `SourceCategory` enum is imported.
+ * Layer 1 summarization therefore cannot fire today; this module is kept as
+ * a ready option for a future L1 pass (see todo.md "Compression layer status").
+ *
  * Implements progressive compression tiers designed to preserve maximum
  * semantic fidelity while reducing token footprint as context pressure
  * increases (ARCHITECTURE.md §4.3 Layer 1). Unlike naive truncation which

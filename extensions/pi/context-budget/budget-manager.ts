@@ -1,17 +1,15 @@
 import { estimateTotalInput, type EstimationResult } from "./token-estimator";
 import * as observability from "./observability";
-import { loadConfig } from "./config";
+import { applyModelOverrides, loadConfig } from "./config";
 
 const DEFAULT_CONTEXT_WINDOW = 131_072;
 const SAFETY_MARGIN_PCT = 0.05;
 
+// Single config-driven path: thresholds come from config.ts (user file +
+// defaults) and are resolved per-model in the constructor via
+// applyModelOverrides(). No module-level threshold constants — they can't see
+// model overrides anyway.
 const _cfgBase = loadConfig();
-const cfgDefaults = _cfgBase.thresholds;
-
-const WARNING_UP = cfgDefaults.warning;       // e.g., 0.75 (75%)
-const CRITICAL_UP = cfgDefaults.critical;     // e.g., 0.90 (90%)
-// FIX 4: Aggressive downward gate — must clear deep into safe territory
-const RECOVERY_LOW_LINE = cfgDefaults.recoveryLine; // e.g., 0.65 (65%)
 
 export enum BudgetState {
 	NORMAL = "normal",
@@ -51,6 +49,18 @@ export class ContextBudgetManager {
 	private readonly safetyMarginPct: number;
 	private readonly outputReserveTokens: number;
 
+	// Thresholds resolved once per model (config.ts is the single source of truth)
+	private readonly warningUp: number; // e.g., 0.75 (75%)
+	private readonly criticalUp: number; // e.g., 0.90 (90%)
+	private readonly recoveryLowLine: number; // hysteresis gate for exiting WARNING/CRITICAL
+	// FIX 4: Aggressive downward line — deficit clearing must reach deep into safe territory
+	private readonly mitigationTarget: number;
+
+	/** Token count below which per-request mitigation considers the budget cleared */
+	get mitigationTargetLine(): number {
+		return Math.floor(this.effectiveCapacity * this.mitigationTarget);
+	}
+
 	private _cumulativeOffloadedTokens = 0;
 	private state: BudgetState = BudgetState.NORMAL;
 	private previousState: BudgetState = BudgetState.NORMAL;
@@ -65,7 +75,12 @@ export class ContextBudgetManager {
 	constructor(config: ManagerConfig) {
 		this.sessionId = config.sessionId;
 		this.modelId = config.modelId ?? "";
-		this.safetyMarginPct = config.safetyMarginPct ?? SAFETY_MARGIN_PCT;
+		const thresholds = applyModelOverrides(_cfgBase, this.modelId).thresholds;
+		this.warningUp = thresholds.warning;
+		this.criticalUp = thresholds.critical;
+		this.recoveryLowLine = thresholds.recoveryLine;
+		this.mitigationTarget = thresholds.mitigationTarget;
+		this.safetyMarginPct = config.safetyMarginPct ?? _cfgBase.estimation?.safetyMarginPct ?? SAFETY_MARGIN_PCT;
 		this.outputReserveTokens = Math.max(0, config.outputReserveTokens ?? 0);
 		this.contextWindow = config.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
 	}
@@ -178,7 +193,7 @@ export class ContextBudgetManager {
 				? "layer1"
 				: "none",
 			recommendCompaction:
-				this.state === BudgetState.CRITICAL || utilization >= CRITICAL_UP,
+				this.state === BudgetState.CRITICAL || utilization >= this.criticalUp,
 			headroomTokens: Math.max(
 				0,
 				this.effectiveCapacity - currentUsage,
@@ -187,7 +202,7 @@ export class ContextBudgetManager {
 			anchored,
 			deficitTokens: Math.max(
 				0,
-				currentUsage - Math.floor(this.effectiveCapacity * RECOVERY_LOW_LINE),
+				currentUsage - this.mitigationTargetLine,
 			),
 		};
 	}
@@ -199,19 +214,25 @@ export class ContextBudgetManager {
 		this.state = next;
 
 		console.info(`[context-budget] state ${this.previousState.toUpperCase()} → ${next.toUpperCase()} (util ${(utilization * 100).toFixed(1)}%)`);
+		observability.recordStateTransition({
+			sessionId: this.sessionId,
+			fromState: this.previousState,
+			toState: next,
+			triggerThreshold: utilization,
+		});
 	}
 
 	private nextState(utilization: number): BudgetState {
 		const prev = this.state;
 
 		// Upward transitions are immediate on breach.
-		if (utilization >= CRITICAL_UP) return BudgetState.CRITICAL;
-		if (utilization >= WARNING_UP && prev === BudgetState.NORMAL) return BudgetState.WARNING;
+		if (utilization >= this.criticalUp) return BudgetState.CRITICAL;
+		if (utilization >= this.warningUp && prev === BudgetState.NORMAL) return BudgetState.WARNING;
 
-		// Downward transitions require crossing RECOVERY_LOW_LINE — hard hysteresis gate.
+		// Downward transitions require crossing recoveryLowLine — hard hysteresis gate.
 		if (prev === BudgetState.CRITICAL || prev === BudgetState.WARNING) {
-			if (utilization < RECOVERY_LOW_LINE) return BudgetState.NORMAL;
-			return utilization < CRITICAL_UP ? BudgetState.WARNING : BudgetState.CRITICAL;
+			if (utilization < this.recoveryLowLine) return BudgetState.NORMAL;
+			return utilization < this.criticalUp ? BudgetState.WARNING : BudgetState.CRITICAL;
 		}
 
 		return BudgetState.NORMAL;

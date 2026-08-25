@@ -27,6 +27,8 @@ export interface BudgetThresholds {
 	critical: number;
 	/** Recovery line — utilization must drop below this to exit CRITICAL (0–1) */
 	recoveryLine: number;
+	/** Mitigation target — per-request deficit clearing aims to bring usage down to this fraction of effective capacity before the request is sent. Must be < warning so mitigation always has headroom to act early (0–1). */
+	mitigationTarget: number;
 }
 
 export interface CompressionConfig {
@@ -107,6 +109,7 @@ export const DEFAULT_CONFIG: ContextBudgetConfig = {
 		warning: 0.75, // WARNING at ~75% utilization
 		critical: 0.90, // CRITICAL at ~90% — leaves room for layers to act before hard cap
 		recoveryLine: 0.65, // Must drop below 65% to exit CRITICAL (hysteresis prevents flapping)
+		mitigationTarget: 0.45, // Per-request deficit clearing target — aggressive so waves clear deep into safe territory before the next call
 	},
 
 	compression: {
@@ -230,6 +233,19 @@ function mergeDefaults(defaults: ContextBudgetConfig, overrides: Partial<Context
 		);
 		merged.thresholds.recoveryLine = Math.min(0.65, merged.thresholds.warning - 0.1);
 	}
+	if (
+		!Number.isFinite(merged.thresholds.mitigationTarget) ||
+		merged.thresholds.mitigationTarget <= 0 ||
+		merged.thresholds.mitigationTarget >= merged.thresholds.warning
+	) {
+		console.warn(
+			"[context-budget] ⚠️ mitigation target must be a finite number below warning — clamping to default.",
+		);
+		merged.thresholds.mitigationTarget = Math.min(
+			DEFAULT_CONFIG.thresholds.mitigationTarget,
+			merged.thresholds.warning - 0.1,
+		);
+	}
 
 	return merged;
 }
@@ -276,6 +292,14 @@ export function validateConfig(cfg: ContextBudgetConfig): ValidationResult {
 	}
 	if (cfg.thresholds.critical <= 0 || cfg.thresholds.critical > 1) {
 		errors.push("critical threshold must be between 0 and 1");
+	}
+	if (!Number.isFinite(cfg.thresholds.mitigationTarget) || cfg.thresholds.mitigationTarget <= 0 || cfg.thresholds.mitigationTarget >= 1) {
+		errors.push("mitigation target must be a finite number between 0 and 1");
+	}
+	if (cfg.thresholds.mitigationTarget >= cfg.thresholds.warning) {
+		warnings.push(
+			`mitigation target (${(cfg.thresholds.mitigationTarget * 100).toFixed(0)}%) is ≥ warning ${(cfg.thresholds.warning * 100).toFixed(0)}% — mitigation would never trigger early`,
+		);
 	}
 	if (cfg.thresholds.warning >= cfg.thresholds.critical) {
 		warnings.push(

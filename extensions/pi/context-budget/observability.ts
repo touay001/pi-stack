@@ -16,6 +16,8 @@
  * console, matching §2.1's transparency goal without drowning logs.
  */
 
+import type { BudgetState } from "./budget-manager";
+
 // ---------------------------------------------------------------------------
 // Event schema definitions (typed unions for structured logging)
 // ---------------------------------------------------------------------------
@@ -58,8 +60,8 @@ export interface FallbackActivatedEvent extends BaseBudgetEvent {
 
 export interface StateTransitionedEvent extends BaseBudgetEvent {
 	kind: BudgetEventKind.STATE_TRANSITIONED;
-	fromState: "normal" | "warning" | "critical";
-	toState: "normal" | "warning" | "critical";
+	fromState: BudgetState;
+	toState: BudgetState;
 	triggerThreshold: number;
 }
 

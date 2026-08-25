@@ -17,6 +17,7 @@
  *         exactly the mock's segments)
  *   seg3  observability: tok/s (avg) · ⟳N · used/win % · gauge · EOS LED
  *   line2 cwd (~-shortened) + git branch, model name right-aligned
+ *   line2 cwd (full path) + git branch, model name right-aligned
  *   line3 extension statuses via footerData, one dim truncated line —
  *         same convention as pi's built-in footer (omitted when empty)
  *
@@ -44,6 +45,8 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { renderContextGauge, colorForThreshold } from "./context-gauge";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 /**
  * Raw-ANSI theme shim for daemon mode. Maps the pi theme tokens this widget
@@ -74,6 +77,18 @@ function formatTokens(count: number): string {
 }
 
 const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+
+/** Resolve a possibly-tilde-relative workspace dir to an absolute path.
+ *  pi's currentDir can come back as "~" or "~/…"; the footer should show the
+ *  full path (matching what the user actually typed / cd'd into), never a
+ *  tilde shortcut. Absolute paths pass through unchanged. */
+function resolveCwd(cwd: string | undefined): string | undefined {
+  if (!cwd || !cwd.trim()) return cwd;
+  const home = homedir();
+  if (cwd === "~") return home;
+  if (cwd.startsWith("~/")) return join(home, cwd.slice(2));
+  return cwd; // already absolute
+}
 
 /** ANSI-aware visible-width cut; appends a reset so spans can't bleed. */
 function truncateVisible(line: string, width: number): string {
@@ -248,7 +263,13 @@ export default function tokPerSec(pi: ExtensionAPI): void {
     } catch {
       /* usage unavailable in this mode — omit the segment */
     }
-    if (v > 0){
+    // EOS LED reflects the last assistant message's terminal state. Show it
+    // whenever we have live context usage (v > 0) OR when an assistant message
+    // has ended (a stop reason is recorded), so failures are reflected even in
+    // transients where context-usage is momentarily unavailable — right after a
+    // compaction (percent === null) or before any model reading exists.
+    const hasLastMessage = stats.lastStopReason != null;
+    if (v > 0 || hasLastMessage) {
       parts.push(eosLed(theme, stats.lastStopReason));
     }
     return parts.join("  ");
@@ -331,6 +352,34 @@ export default function tokPerSec(pi: ExtensionAPI): void {
           }
           if (stats.totalCost) seg1Parts.push(`$${stats.totalCost.toFixed(3)}`);
 
+          // --- line2: cwd + branch, model right-aligned ---
+          // Resolve pi's possibly-tilde-relative workspace to an absolute path
+          // so the footer shows what the user actually cd'd into. Computed up
+          // front so it can be shown even before any tokens have been generated.
+          let cwd = resolveCwd(ctx.sessionManager.getCwd());
+          const branch = footerData.getGitBranch();
+          const left2 = theme.fg("dim", cwd + (branch ? ` (${branch})` : ""));
+          const model2 = (ctx as { model?: { id?: string; reasoning?: boolean } }).model;
+          const modelName = model2?.id || "no-model";
+          // Thinking level appended to the model name (e.g. "qwen3.6… (medium)") —
+          // getThinkingLevel lives on the pi API object, not the event ctx.
+          const level = model2?.reasoning ? pi.getThinkingLevel() : null;
+          const right2 = theme.fg("dim", level ? `${modelName} (${level})` : modelName);
+
+          let line2: string;
+          const leftW = stripAnsi(left2).length;
+          const rightW = stripAnsi(right2).length;
+          if (leftW + 2 + rightW <= width) {
+            line2 = left2 + " ".repeat(Math.max(1, width - leftW - rightW)) + right2;
+          } else {
+            line2 = left2;
+          }
+
+          // Idle state — no assistant usage recorded yet: show the workspace/model
+          // line so it is always visible (previously nothing rendered until some
+          // tokens were generated). seg3's observability gauges stay hidden too.
+          if (seg1Parts.length === 0) return [line2];
+
 
           // --- seg3: observability run, LED BY the budget status when present
           //     (context-budget publishes `budget: off:Nt · archive≈K · …`
@@ -351,27 +400,6 @@ export default function tokPerSec(pi: ExtensionAPI): void {
           let line1 = bracket(seg1Parts
             .map((p) => (p.includes("\x1b") ? p : theme.fg("dim", p)))
             .join(theme.fg("dim", " "))) + bracket(seg3);
-
-          // --- line2: cwd + branch, model right-aligned ---
-          let cwd = ctx.sessionManager.getCwd();
-          if (process.env.HOME) cwd = cwd.replace(process.env.HOME, "~");
-          const branch = footerData.getGitBranch();
-          const left2 = theme.fg("dim", cwd + (branch ? ` (${branch})` : ""));
-          const model2 = (ctx as { model?: { id?: string; reasoning?: boolean } }).model;
-          const modelName = model2?.id || "no-model";
-          // Thinking level appended to the model name (e.g. "qwen3.6… (medium)") —
-          // getThinkingLevel lives on the pi API object, not the event ctx.
-          const level = model2?.reasoning ? pi.getThinkingLevel() : null;
-          const right2 = theme.fg("dim", level ? `${modelName} (${level})` : modelName);
-
-          let line2: string;
-          const leftW = stripAnsi(left2).length;
-          const rightW = stripAnsi(right2).length;
-          if (leftW + 2 + rightW <= width) {
-            line2 = left2 + " ".repeat(Math.max(1, width - leftW - rightW)) + right2;
-          } else {
-            line2 = left2;
-          }
 
           // Overflow: line1 too wide → hard-cut ANSI-aware.
           if (stripAnsi(line1).length > width) line1 = truncateVisible(line1, width);
