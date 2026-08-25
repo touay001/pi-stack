@@ -177,7 +177,13 @@ export class ContextBudgetManager {
 			// Estimator path: sources are expected to be the POST-FILTER prompt
 			// view (index.ts filters archived turns before mapping sources), so
 			// subtracting the ledger here would double-count removed tokens.
-			estimation = await estimateTotalInput(sources, this.modelId, this.contextWindow, this.safetyMarginPct);
+			estimation = await estimateTotalInput(
+		sources,
+		this.modelId,
+		this.contextWindow,
+		this.safetyMarginPct,
+		_cfgBase.estimation?.tier2BufferMultiplier ?? 1.1,
+	);
 			currentUsage = estimation.totalEstimatedTokens;
 			utilization = this.effectiveCapacity > 0 ? estimation.totalEstimatedTokens / this.effectiveCapacity : 0;
 			this.totalInputTokens += estimation.totalEstimatedTokens;

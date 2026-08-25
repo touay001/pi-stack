@@ -69,14 +69,14 @@ function tier1Categorize(sources: EstimatedSource[], genericRatio: number): void
  * Re-estimates sources with the provider-specific ratio instead of the
  * generic one. Good enough for early-warning decisions.
  */
-function tier2Heuristic(sources: EstimatedSource[], modelId: string): void {
+function tier2Heuristic(sources: EstimatedSource[], modelId: string, bufferMultiplier = TIER2_BUFFER): void {
 	const ratio = ratioForProvider(detectProvider(modelId));
 	for (const source of sources) {
 		if (source.exactCount !== undefined) continue;
 		const chars = source.content !== null ? source.content.length : (source.lengthHint ?? 0);
 		const refined = Math.ceil(chars * ratio);
 		source.estimatedCount =
-			source.bucket === SourceSizeBucket.SMALL ? refined : Math.ceil(refined * TIER2_BUFFER);
+			source.bucket === SourceSizeBucket.SMALL ? refined : Math.ceil(refined * bufferMultiplier);
 	}
 }
 
@@ -140,6 +140,7 @@ export async function estimateTotalInput(
 	modelId: string,
 	contextWindowCapacity: number,
 	safetyMarginPct = 0.05,
+	tier2BufferMultiplier = TIER2_BUFFER,
 ): Promise<EstimationResult> {
 	const working: EstimatedSource[] = sources.map((s) => ({
 		name: s.name,
@@ -154,7 +155,7 @@ export async function estimateTotalInput(
 	// Phase B: promote through Tier 2 when the total is non-trivial.
 	let tierUsed: EstimationResult["tierUsed"] = "tier1";
 	if (runningSum > 2000 || hasLargeBuckets(working)) {
-		tier2Heuristic(working, modelId);
+		tier2Heuristic(working, modelId, tier2BufferMultiplier);
 		runningSum = sumSources(working);
 		tierUsed = "tier2";
 	}

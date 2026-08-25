@@ -95,6 +95,7 @@ export function offloadStaleTurns(
     sessionId: string,
     keepRecent: number = 8,
     manifestCustomType: string | null = null,
+    batchSize: number = OFFLOAD_BATCH,
 ): OffloadResult {
     const candidates: Array<{ startIdx:number; endIdx:number; size:number; ids:string[] }> = [];
 
@@ -135,9 +136,9 @@ export function offloadStaleTurns(
     // Compaction-aware recall (§recall-hot): turns whose content was just re-fetched via budget.recall are "hot" until they age out of the recent window (HOT_TTL_MS). Re-archiving them immediately would thrash — retrieve → truncate → retrieve again. They stay out of victim selection; everything else is oldest-first, as before.
     const hotIds = getHotRecalledIds(sessionId);
     const isHotUnit = (u: { startIdx:number; endIdx:number; size:number; ids:string[] }) => u.ids.some((id) => hotIds.has(id));
-    const batch = stale.filter((u) => !isHotUnit(u)).slice(0, OFFLOAD_BATCH);
-    if (stale.length > 0 && hotIds.size > 0 && batch.length < Math.min(stale.length, OFFLOAD_BATCH)) {
-        console.info(`[context-budget] offload wave: recall-hot protection held ${Math.min(stale.length, OFFLOAD_BATCH) - batch.length} unit(s)`);
+    const batch = stale.filter((u) => !isHotUnit(u)).slice(0, batchSize);
+    if (stale.length > 0 && hotIds.size > 0 && batch.length < Math.min(stale.length, batchSize)) {
+        console.info(`[context-budget] offload wave: recall-hot protection held ${Math.min(stale.length, batchSize) - batch.length} unit(s)`);
     }
 
     const archivedIds = new Set<string>();

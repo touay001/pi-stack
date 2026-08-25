@@ -46,6 +46,8 @@ export interface PruneOptions {
 	modelId?: string;
 	/** Override "now" for deterministic tests */
 	now?: number;
+	/** Recency half-life in ms (default 30 min; config memoryPruning.recencyHalfLifeMinutes) */
+	recencyHalfLifeMs?: number;
 }
 
 export interface PruneResult {
@@ -67,12 +69,12 @@ const TASK_RELEVANCE_BOOST = 0.25;
  * recency: exponential decay since last access.
  * frequency: log-scaled access count, normalized at ~10 accesses.
  */
-export function scoreMemory(item: MemoryItem, now: number): number {
+export function scoreMemory(item: MemoryItem, now: number, halfLifeMs = RECENCY_HALF_LIFE_MS): number {
 	if (item.protected) return 1 + TASK_RELEVANCE_BOOST;
 
 	const lastAccess = item.lastAccessedAt ?? item.injectedAt;
 	const age = Math.max(0, now - lastAccess);
-	const recency = Math.pow(0.5, age / RECENCY_HALF_LIFE_MS);
+	const recency = Math.pow(0.5, age / halfLifeMs);
 
 	const accesses = Math.max(1, item.accessCount ?? 1);
 	const frequency = Math.min(1, Math.log2(1 + accesses) / Math.log2(11));
@@ -94,10 +96,11 @@ export function scoreMemory(item: MemoryItem, now: number): number {
 export function pruneMemories(items: MemoryItem[], options: PruneOptions = {}): PruneResult {
 	const now = options.now ?? Date.now();
 	const threshold = options.priorityThreshold ?? 0.35;
+	const halfLifeMs = options.recencyHalfLifeMs ?? RECENCY_HALF_LIFE_MS;
 	const tokensToFree = options.tokensToFree ?? Number.POSITIVE_INFINITY;
 
 	const scored = items
-		.map((item) => ({ item, score: scoreMemory(item, now) }))
+		.map((item) => ({ item, score: scoreMemory(item, now, halfLifeMs) }))
 		.sort((a, b) => a.score - b.score || a.item.id.localeCompare(b.item.id));
 
 	const kept: MemoryItem[] = [];
@@ -122,7 +125,12 @@ export function pruneMemories(items: MemoryItem[], options: PruneOptions = {}): 
 // reflect live session behavior, not just injection order.
 // ---------------------------------------------------------------------------
 
-const MAX_TRACKED = 500;
+const MAX_TRACKED_DEFAULT = 500;
+let ledgerCap = MAX_TRACKED_DEFAULT;
+/** Override the access-ledger cap (config memoryPruning.maxTrackedAccesses). */
+export function setAccessLedgerCap(maxEntries: number): void {
+	if (Number.isFinite(maxEntries) && maxEntries > 0) ledgerCap = Math.floor(maxEntries);
+}
 const accessLedger = new Map<string, { lastAccessedAt: number; accessCount: number }>();
 
 export function recordMemoryAccess(id: string, now = Date.now()): void {
@@ -131,7 +139,7 @@ export function recordMemoryAccess(id: string, now = Date.now()): void {
 		entry.lastAccessedAt = now;
 		entry.accessCount += 1;
 	} else {
-		if (accessLedger.size >= MAX_TRACKED) {
+		if (accessLedger.size >= ledgerCap) {
 			// Drop the oldest-touched entry to stay bounded.
 			let oldestId: string | null = null;
 			let oldestAt = Number.POSITIVE_INFINITY;

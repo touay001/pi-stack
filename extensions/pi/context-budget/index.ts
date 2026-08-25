@@ -1,6 +1,6 @@
 import { initializeBudgetManager } from "./budget-manager";
 import { SourceCategory } from "./layer-compression";
-import { pruneMemories, withLedgerData } from "./layer-memory-prune";
+import { pruneMemories, withLedgerData, setAccessLedgerCap } from "./layer-memory-prune";
 import { truncateToolResults } from "./layer-tool-truncate";
 import {
 	offloadStaleTurns,
@@ -13,6 +13,7 @@ import {
 	markRecalled,
 } from "./layer-kernel-offload";
 import * as observability from "./observability";
+import { loadConfig } from "./config";
 import { getSharedSidecarClient } from "../kernel/sidecar-client";
 
 import { promises as fsp } from "node:fs";
@@ -21,7 +22,6 @@ import * as path from "path";
 // Thresholds (warning / critical / recovery line / mitigation target) live in
 // config.ts — single source of truth; the manager resolves them per model at construction.
 export const CONFIG = {
-	KEEP_RECENT_ON_OFFLOAD: 6,
 	// Layer 4 runs in waves until the deficit clears; cap prevents runaway loops
 	MAX_OFFLOAD_WAVES: 8,
 	// Recent-window protection: the model's ACTIVE working set (this turn's
@@ -52,6 +52,13 @@ export const CONFIG = {
 	// 1.0 = disabled (original behavior); ~0.90 counters the over-estimate bias.
 	PROMPT_ESTIMATE_CORRECTION: 0.9, // experiment — revert to 1.0 if it causes overrun
 };
+
+// Layer knobs come from the shared config (config.json overrides DEFAULT_CONFIG).
+const cfg = loadConfig();
+observability.setMaxLogEntries(cfg.observability.maxLogEntries);
+observability.setStateTransitionLogging(cfg.observability.logStateTransitions);
+	observability.setLayerActivationLogging(cfg.observability.logLayerActivations);
+setAccessLedgerCap(cfg.memoryPruning.maxTrackedAccesses);
 
 /** Manifest messages use a dedicated type — progress-buffer.ts defensively strips
  *  every `pi-stack.progress_buffer` message, so sharing that type would delete
@@ -400,12 +407,18 @@ export default function contextBudget(pi) {
 			// re-run loops (py 18→26+).
 			const protectedIds = recentProtectedIds(
 				workingMessages,
-				CONFIG.KEEP_RECENT_ON_OFFLOAD,
+				cfg.compression.keepRecentMessages,
 				Math.floor(CONFIG.RECENT_PROTECT_RATIO * manager.effectiveCapacity),
 			);
 			const toolItems = collectToolItems(workingMessages, protectedIds);
 			if (toolItems.length > 0) {
-				const tr = truncateToolResults(toolItems, { tokensToFree: Number.MAX_SAFE_INTEGER, modelId });
+				const tr = truncateToolResults(toolItems, {
+			tokensToFree: Number.MAX_SAFE_INTEGER,
+			modelId,
+			minVictimTokens: cfg.toolTruncation.minVictimTokens,
+			stubHeadChars: cfg.toolTruncation.stubHeadChars,
+			stubTailChars: cfg.toolTruncation.stubTailChars,
+		});
 				if (tr.truncatedIds.length > 0) {
 					const finalById = new Map();
 					for (const r of tr.results) {
@@ -427,7 +440,12 @@ export default function contextBudget(pi) {
 			if (dynamicDeficit > 0) {
 				const memItems = collectMemoryItems(workingMessages);
 				if (memItems.length > 0) {
-					const pr = pruneMemories(withLedgerData(memItems), { tokensToFree: dynamicDeficit, modelId });
+					const pr = pruneMemories(withLedgerData(memItems), {
+		tokensToFree: dynamicDeficit,
+		modelId,
+		priorityThreshold: cfg.memoryPruning.priorityThreshold,
+		recencyHalfLifeMs: cfg.memoryPruning.recencyHalfLifeMinutes * 60_000,
+	});
 					if (pr.pruned.length > 0) {
 						workingMessages = applyMemoryPruning(workingMessages, new Set(pr.pruned.map((p) => p.id)));
 						dynamicDeficit -= pr.tokensFreed;
@@ -449,7 +467,13 @@ export default function contextBudget(pi) {
 				for (let wave = 0; wave < CONFIG.MAX_OFFLOAD_WAVES; wave++) {
 					if (dynamicDeficit <= 0 && !(evaluation.recommendCompaction && wave === 0)) break;
 
-					const offload = offloadStaleTurns(workingMessages, sessionId, CONFIG.KEEP_RECENT_ON_OFFLOAD, MANIFEST_CUSTOM_TYPE);
+					const offload = offloadStaleTurns(
+			workingMessages,
+			sessionId,
+			cfg.compression.keepRecentMessages,
+			MANIFEST_CUSTOM_TYPE,
+			cfg.compression.offloadBatchSize,
+	);
 					if (offload.archivedIds.size === 0) break; // nothing new to archive
 
 					newlyArchived.push(...workingMessages.filter((m) => offload.archivedIds.has(stableMsgId(m) ?? UNTRACKED_MSG)));

@@ -75,7 +75,24 @@ export type BudgetLogEntry =
 // In-memory ring buffer holding last N entries (prevents unbounded growth)
 // ---------------------------------------------------------------------------
 
-const MAX_LOG_ENTRIES = 200; // enough for ~2 hours of typical session activity
+const MAX_LOG_ENTRIES_DEFAULT = 200;
+let logCap = MAX_LOG_ENTRIES_DEFAULT; // override via setMaxLogEntries (config observability.maxLogEntries)
+/** Override the ring-buffer cap. */
+export function setMaxLogEntries(max: number): void {
+	if (Number.isFinite(max) && max > 0) logCap = Math.floor(max);
+}
+let stateTransitionLoggingEnabled = true; // default ON until config is loaded
+
+/** Gate for recordStateTransition — wired from observability.logStateTransitions. */
+export function setStateTransitionLogging(enabled: boolean): void {
+	stateTransitionLoggingEnabled = enabled;
+}
+let layerActivationLoggingEnabled = true; // default ON until config is loaded
+
+/** Gate for recordFallbackActivation — wired from observability.logLayerActivations. */
+export function setLayerActivationLogging(enabled: boolean): void {
+	layerActivationLoggingEnabled = enabled;
+}
 let eventBuffer: BudgetLogEntry[] = [];
 
 // ---------------------------------------------------------------------------
@@ -96,13 +113,15 @@ export function recordFallbackActivation(event: Omit<FallbackActivatedEvent, "ti
 		kind: BudgetEventKind.FALLBACK_ACTIVATED,
 		timestamp: new Date(),
 	};
+	if (!layerActivationLoggingEnabled) return;
 	pushEntry(entry);
-	// Layer activations ARE the transparency story (§2.1 goal 5) — always surface.
+	// Layer activations ARE the transparency story (§2.1 goal 5) — surface when logging is on.
 	const saved = entry.tokensSaved !== undefined ? ` (~${entry.tokensSaved} tokens saved)` : "";
 	console.warn(`[context-budget] ⚠️ layer ${entry.layerNumber} (${entry.layerName}) activated: ${entry.reason}${saved}`);
 }
 
 export function recordStateTransition(event: Omit<StateTransitionedEvent, "timestamp" | "kind">): void {
+	if (!stateTransitionLoggingEnabled) return;
 	const entry: StateTransitionedEvent = {
 		...event,
 		kind: BudgetEventKind.STATE_TRANSITIONED,
@@ -150,7 +169,7 @@ export function clearHistory(): void {
 
 function pushEntry(entry: BudgetLogEntry): void {
 	eventBuffer.push(entry);
-	if (eventBuffer.length > MAX_LOG_ENTRIES) {
+	if (eventBuffer.length > logCap) {
 		eventBuffer.shift(); // drop oldest to maintain bounded size
 	}
 }

@@ -45,6 +45,10 @@ export interface TruncateOptions {
 	minVictimTokens?: number;
 	/** Model id for counting (family ratio) */
 	modelId?: string;
+	/** Head chars kept in a stub (default 800; config toolTruncation.stubHeadChars) */
+	stubHeadChars?: number;
+	/** Tail chars kept in a stub (default 400; config toolTruncation.stubTailChars) */
+	stubTailChars?: number;
 }
 
 export interface TruncateResult {
@@ -64,17 +68,17 @@ export interface TruncateResult {
 const STUB_HEAD_CHARS = 800;
 const STUB_TAIL_CHARS = 400;
 
-export function renderStub(item: ToolResultItem, originalTokens: number): string {
+export function renderStub(item: ToolResultItem, originalTokens: number, head = STUB_HEAD_CHARS, tail = STUB_TAIL_CHARS): string {
 	const pointer = item.sourceRef ? ` — re-fetch: ${item.sourceRef}` : "";
-	const omitted = item.content.length - STUB_HEAD_CHARS - STUB_TAIL_CHARS;
+	const omitted = item.content.length - head - tail;
 
 	if (omitted <= 0) return item.content;
 
 	return (
-		`${item.content.slice(0, STUB_HEAD_CHARS)}\n\n` +
+		`${item.content.slice(0, head)}\n\n` +
 		`… [${omitted} chars (~${originalTokens} tokens) omitted by context budget` +
 		`${pointer}; re-run the tool if you need the full output] …\n\n` +
-		`${item.content.slice(-STUB_TAIL_CHARS)}`
+		`${item.content.slice(-tail)}`
 	);
 }
 
@@ -94,6 +98,8 @@ export function truncateToolResults(items: ToolResultItem[], options: TruncateOp
 	const modelId = options.modelId ?? "";
 	const tokensToFree = options.tokensToFree ?? Number.POSITIVE_INFINITY;
 	const minVictimTokens = options.minVictimTokens ?? 300;
+	const head = options.stubHeadChars ?? STUB_HEAD_CHARS;
+	const tail = options.stubTailChars ?? STUB_TAIL_CHARS;
 
 	// Phase 1 — size tracking: estimate every item once.
 	const sized = items.map((item) => ({
@@ -112,7 +118,7 @@ export function truncateToolResults(items: ToolResultItem[], options: TruncateOp
 		if (tokensFreed >= tokensToFree) break;
 		truncateSet.add(item.id);
 		// Stub keeps head+tail, so freed ≈ original minus stub overhead.
-		const stubChars = STUB_HEAD_CHARS + STUB_TAIL_CHARS + 160;
+		const stubChars = head + tail + 160;
 		const stubTokens = countTokens("x".repeat(stubChars), modelId);
 		tokensFreed += Math.max(0, tokens - stubTokens);
 	}
@@ -122,7 +128,7 @@ export function truncateToolResults(items: ToolResultItem[], options: TruncateOp
 		const truncate = truncateSet.has(item.id);
 		return {
 			...item,
-			finalContent: truncate ? renderStub(item, tokens) : item.content,
+			finalContent: truncate ? renderStub(item, tokens, head, tail) : item.content,
 			truncated: truncate,
 		};
 	});
