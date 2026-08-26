@@ -45,8 +45,9 @@ chmod +x ~/.local/bin/llama-swap
 ```sh
 git clone <this-repo-url> ~/Projects/pi-stack
 cd ~/Projects/pi-stack
-./scripts/install.sh --configs --venv
-# installs: llama-swap config + systemd unit, pi/prime settings+models, extensions, venv
+./scripts/install.sh --configs
+# restores: llama-swap config + systemd unit, pi/prime settings+models, SYSTEM.md
+# (extensions are registered as a pi package in step 4b — no symlink farm anymore)
 
 # llama-swap service:
 systemctl --user enable --now llama-swap
@@ -67,14 +68,49 @@ sudo npm install -g prime-agent                   # 0.8.x (same engine, own CLI)
 Both CLIs read `~/.pi/agent/` and `~/.prime/agent/` — already populated by step 3.
 Sign in if you use cloud providers (stores `auth.json` — never committed).
 
-## 5. iKernel venv
+## 4b. The extension package
 
-Done by `--venv` (uv). Manual equivalent:
+The extensions ship as ONE pi package (root `package.json` → `"pi": { "extensions": […] }`,
+10 entries — an allowlist: tests/docs/backups in the repo never load).
+
+**Dev machine (runs live from the working tree — this is the dev loop):**
 
 ```sh
-uv venv ~/.pi/agent/extensions/kernel/venv
+pi install ~/Projects/pi-stack
+pi list          # shows "../../Projects/pi-stack"
+# edit files → restart the pi session → changes are live
+# new extension file = one line in the root package.json manifest
+```
+
+**Prod / other machines (git source — pi clones, installs and updates natively):**
+
+```sh
+pi install https://github.com/touay001/pi-stack@v0.1.0   # pinned to a tag (recommended)
+pi install https://github.com/touay001/pi-stack          # or track the default branch
+pi update                                                # refresh a git package
+pi remove  https://github.com/touay001/pi-stack          # uninstall
+```
+
+Tags are cut with `./scripts/pack-prod.sh tag <version>` (verifies the tree first).
+
+**Never install BOTH the local path and the git URL in the same pi** — they resolve to
+different directories, so every extension would load twice. Sandbox testing without
+touching your real setup: `env PI_CODING_AGENT_DIR=/tmp/pi-sandbox pi install <source>`
+(pi keeps settings/packages/extensions under that dir instead of `~/.pi/agent`).
+
+## 5. iKernel venv
+
+**Automatic.** On first kernel use, the extensions build the venv at
+`$XDG_STATE_HOME/pi-stack/venv` (fallback `~/.local/state/pi_stack/venv`) and
+install `extensions/pi/kernel/requirements.txt` (uv → uv/3.12 → python3-venv ladder;
+~1 min, one-time). The venv lives OUTSIDE the package so pi's update path
+(`git clean -fdx` on git packages) can't wipe it. Optional pre-build:
+`./scripts/install.sh --venv`. Manual equivalent:
+
+```sh
+uv venv "${XDG_STATE_HOME:-$HOME/.local/state}/pi_stack/venv"
 uv pip install -r ~/Projects/pi-stack/extensions/pi/kernel/requirements.txt \
-  --python ~/.pi/agent/extensions/kernel/venv/bin/python
+  --python "${XDG_STATE_HOME:-$HOME/.local/state}/pi_stack/venv/bin/python"
 ```
 
 prime's own kernel venv (if used): `~/.prime/agent/kernel-venv` — same requirements.

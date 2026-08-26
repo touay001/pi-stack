@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # install.sh — restore the pi-stack onto this machine (idempotent).
 #
-#   ./scripts/install.sh            # extensions + SYSTEM.md only (symlinks, safe to re-run)
+#   ./scripts/install.sh            # register the extension package + SYSTEM.md (safe to re-run)
 #   ./scripts/install.sh --configs  # ALSO restore settings/models/llama-swap/systemd (backs up first)
-#   ./scripts/install.sh --venv     # ALSO recreate the iKernel venv via uv (from kernel/requirements.txt)
+#   ./scripts/install.sh --venv     # ALSO pre-build the iKernel venv via uv (optional — pi builds
+#                                   #   it automatically on first kernel use; this just front-loads it)
 #
 # Design:
-#   - Extensions are SYMLINKED from the repo: the repo becomes the single
-#     source of truth; edits here go live on next agent start.
+#   - Extensions ship as ONE pi package: the repo registers itself as a
+#     local-path package source (`pi install <repo>`), and pi loads the
+#     entries listed in the root package.json `pi.extensions` manifest —
+#     live from the working tree, no symlink farm. (The legacy farm under
+#     ~/.pi/agent/extensions/ was removed 2026-08-26; do not recreate it.)
 #   - Configs are COPIED (live files are mutated by the tools — recentModels,
 #     session state — so the repo holds the reference, not a live symlink).
 #   - auth.json / credentials are NEVER touched.
@@ -42,25 +46,19 @@ link_one() {  # link_one <repo-file> <live-path>
   echo "  linked: $dst -> $src"
 }
 
-echo "== pi extensions (~/.pi/agent/extensions/) =="
-for f in "$REPO"/extensions/pi/*.ts "$REPO"/extensions/pi/*.md \
-         "$REPO"/extensions/pi/Persistent IPython Kernel Extension.txt \
-         "$REPO"/extensions/pi/tok-per-sec.footer-version.ts.bak; do
-  [ -e "$f" ] || continue
-  link_one "$f" "/home/akram/.pi/agent/extensions/$(basename "$f")"
-done
-
-echo "== iKernel sources (venv untouched) =="
-for f in "$REPO"/extensions/pi/kernel/*; do
-  [ -f "$f" ] || continue
-  link_one "$f" "/home/akram/.pi/agent/extensions/kernel/$(basename "$f")"
-done
-
-echo "== Context budget sources =="
-for f in "$REPO"/extensions/pi/context-budget/*; do
-  [ -f "$f" ] || continue
-  link_one "$f" "/home/akram/.pi/agent/extensions/context-budget/$(basename "$f")"
-done
+echo "== pi extension package =="
+if command -v pi >/dev/null 2>&1; then
+  pi install "$REPO"
+  echo "  registered as a local-path package (user scope); entries load live from the working tree."
+  echo "  manifest: $(node -e 'const p=require(process.argv[1]+"/package.json");console.log(p.pi.extensions.length+" entries")' "$REPO") (root package.json pi.extensions)"
+else
+  echo "  pi not on PATH — install the agent first (npm install -g @earendil-works/pi-coding-agent),"
+  echo "  then run: pi install $REPO"
+fi
+if [ -e /home/akram/.pi/agent/extensions/context-budget ] || [ -L /home/akram/.pi/agent/extensions/tok-per-sec.ts ]; then
+  echo "  WARNING: legacy symlink-farm entries detected under ~/.pi/agent/extensions/ —"
+  echo "  they duplicate the package (double-load). Remove them (see todo.md P2 record)."
+fi
 
 echo "== SYSTEM.md =="
 link_one "$REPO/config/pi/SYSTEM.md" "/home/akram/.pi/agent/SYSTEM.md"
@@ -88,15 +86,17 @@ echo "  -> add to tray: right-click the system tray > Configure System Tray > En
 echo "     > enable 'llama-swap Control' (restart plasmashell if it was open during install)"
 
 if [ "$DO_VENV" = 1 ]; then
-  echo "== iKernel venv (uv) =="
-  VENV=/home/akram/.pi/agent/extensions/kernel/venv
+  echo "== iKernel venv (uv) — optional pre-build =="
+  # Same location sidecar-client.ts resolveVenvDir() uses. Pi builds this
+  # automatically on first kernel use (bootstrapVenv); this flag only front-loads it.
+  VENV="${XDG_STATE_HOME:-$HOME/.local/state}/pi_stack/venv"
   if command -v uv >/dev/null 2>&1; then
     mkdir -p "$(dirname "$VENV")"
     uv venv "$VENV" --python python3 2>/dev/null || echo "  (venv exists — reusing)"
     uv pip install -r "$REPO/extensions/pi/kernel/requirements.txt" --python "$VENV/bin/python"
     echo "  venv ready: $($VENV/bin/python --version 2>&1)"
   else
-    echo "  uv not found — install uv first, or: $VENV/bin/python -m venv $VENV && pip install -r kernel/requirements.txt"
+    echo "  uv not found — skip this flag; pi will bootstrap the venv on first kernel use"
   fi
 fi
 
