@@ -55,8 +55,10 @@ curl -s http://127.0.0.1:8080/health
 ```
 
 `--configs` restores `settings.json` / `models.json` for both agents — including the
-**half-window contextWindow values** and **compaction { reserveTokens, keepRecentTokens }**
-that the whole virtual-context design depends on. Don't skip it.
+**half-window contextWindow values** the virtual-context design depends on, and
+**pi-native compaction DISABLED** (`compaction.enabled: false`): with the budget
+manager active, pi's LLM summarization must stay off — context management belongs
+to the extension layer (deterministic compaction + offload/recall). Don't skip it.
 
 ## 4. Agents
 
@@ -93,18 +95,31 @@ pi remove  https://github.com/touay001/pi-stack          # uninstall
 
 Tags are cut with `./scripts/pack-prod.sh tag <version>` (verifies the tree first).
 
-**Required after every git-source install: the SYSTEM.md memory discipline.**
-pi loads it from `~/.pi/agent/SYSTEM.md` (a file resource — packages cannot ship
-it), and without it the model ignores the virtual-memory discipline (keeps data
-out of the kernel, references by name, uses recall). Install it from the clone:
+**Required after every git-source install: SYSTEM.md + compaction off.**
+Packages cannot ship either (pi loads them from the agent dir). Without
+`~/.pi/agent/SYSTEM.md` the model ignores the memory discipline (kernel-first,
+recall by name); with pi-native compaction left ON, the LLM summarizer fights
+the budget manager. Post-install minimum:
 
 ```sh
 cp ~/.pi/agent/git/github.com/touay001/pi-stack/config/pi/SYSTEM.md ~/.pi/agent/SYSTEM.md
-# or run the clone's scripts/install.sh for SYSTEM.md + configs in one go
+cp ~/.pi/agent/git/github.com/touay001/pi-stack/config/pi/models.json  ~/.pi/agent/models.json
 ```
 
-(On a dev machine `install.sh` symlinks it from the repo instead — tracked file,
-so it survives package updates and moves with them.)
+and merge into `~/.pi/agent/settings.json` (keep the `packages` entry `pi install` wrote):
+
+```json
+{
+  "defaultProvider": "llama-swap",
+  "defaultModel": "ornith1.5-35b",
+  "defaultThinkingLevel": "medium",
+  "compaction": { "enabled": false }
+}
+```
+
+(On a dev machine `install.sh` handles all of this: package registration +
+configs; it symlinks SYSTEM.md from the repo — a tracked file, so it survives
+package updates and moves with them.)
 
 **Never install BOTH the local path and the git URL in the same pi** — they resolve to
 different directories, so every extension would load twice. Sandbox testing without

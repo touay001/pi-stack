@@ -1,9 +1,9 @@
 {
-  "defaultModel": "ornith1.0-35b-nvfp4",
+  "defaultModel": "ornith1.5-35b",
   "defaultProvider": "llama-swap",
   "defaultThinkingLevel": "medium",
   "hideThinkingBlock": false,
-  "lastChangelogVersion": "0.84.2",
+  "lastChangelogVersion": "0.84.3",
   "default_tools": [
     "grep",
     "find",
@@ -18,10 +18,6 @@
   "quietStartup": false,
   "theme": "dark",
   "compaction": {
-    "reserveTokens": 8192,
-    "keepRecentTokens": 6000
-  },
-  "extensions": [
-    "extensions/context-budget/index.ts"
-  ]
+    "enabled": false
+  }
 }
