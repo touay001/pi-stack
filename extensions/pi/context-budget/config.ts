@@ -264,8 +264,10 @@ function migrateLegacyConfigFile(): void {
 	try {
 		st = fs.statSync(legacy);
 	} catch (err) {
+		// ENOENT = normal "no legacy config" case on any fresh install — silent.
+		if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
 		console.warn(`[context-budget] Legacy config migration skipped: ${String(err)}`);
-		return; // no legacy file → nothing to migrate
+		return; // unreadable legacy file → nothing to migrate
 	}
 	if (!st.isFile()) return;
 
