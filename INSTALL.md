@@ -93,6 +93,19 @@ pi remove  https://github.com/touay001/pi-stack          # uninstall
 
 Tags are cut with `./scripts/pack-prod.sh tag <version>` (verifies the tree first).
 
+**Required after every git-source install: the SYSTEM.md memory discipline.**
+pi loads it from `~/.pi/agent/SYSTEM.md` (a file resource — packages cannot ship
+it), and without it the model ignores the virtual-memory discipline (keeps data
+out of the kernel, references by name, uses recall). Install it from the clone:
+
+```sh
+cp ~/.pi/agent/git/github.com/touay001/pi-stack/config/pi/SYSTEM.md ~/.pi/agent/SYSTEM.md
+# or run the clone's scripts/install.sh for SYSTEM.md + configs in one go
+```
+
+(On a dev machine `install.sh` symlinks it from the repo instead — tracked file,
+so it survives package updates and moves with them.)
+
 **Never install BOTH the local path and the git URL in the same pi** — they resolve to
 different directories, so every extension would load twice. Sandbox testing without
 touching your real setup: `env PI_CODING_AGENT_DIR=/tmp/pi-sandbox pi install <source>`
