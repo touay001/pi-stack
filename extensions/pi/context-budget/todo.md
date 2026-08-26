@@ -67,5 +67,5 @@ Open decision points: ~~progress-buffer in/out of the set~~ → resolved 2026-08
 
 - [ ] **First-contact resume:** a deliberate kill-and-resume on a real session — confirm the `[context-budget] session resume:` sizing line, kernel re-hydration via restore-on-boot, and that the ledger/epoch/snapshot files landed in the XDG state dirs (not `/tmp`).
 - [ ] **Janitor first enablement:** add a `janitor` block to config.json and watch the first digest pass against a real backlog (pacing is pinned by tests; confirm live behavior).
-- [ ] **Update-survival proof:** run pi's package update path once and verify installed-package state is intact (the `git clean -fdx` risk that motivated P0).
+- [x] **Update-survival proof:** closed 2026-08-27 in the fresh-machine sandbox (P3): tip advanced 5833095→21b0daf → `pi update` ran `reset --hard` + `git clean -fdx` (marker planted INSIDE the clone was wiped — the risk was real), clone updated, XDG state venv INTACT, post-update resolve = all 10 entries from the updated clone.
 - [ ] **Snapshot cadence observation:** after a normal workday, compare snapshot count vs archive events (min-gap 10 min default) and tune `kernelSnapshots.minGapMinutes` if needed.
