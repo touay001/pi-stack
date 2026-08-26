@@ -121,6 +121,13 @@ and merge into `~/.pi/agent/settings.json` (keep the `packages` entry `pi instal
 configs; it symlinks SYSTEM.md from the repo — a tracked file, so it survives
 package updates and moves with them.)
 
+**The llama-swap Plasma tray widget is NOT part of the pi package** (pi ships
+extensions/skills/prompts/themes only; a plasmoid is desktop-shell machinery).
+It lives in the repo at `plasmoids/com.akram.llamaswap` and is installed by
+`install.sh` (symlink into `~/.local/share/plasma/plasmoids/` + kbuildsycoca6
+refresh). On a prod machine, run the clone's `install.sh` once for widget +
+SYSTEM.md + configs in one go.
+
 **Never install BOTH the local path and the git URL in the same pi** — they resolve to
 different directories, so every extension would load twice. Sandbox testing without
 touching your real setup: `env PI_CODING_AGENT_DIR=/tmp/pi-sandbox pi install <source>`
