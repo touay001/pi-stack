@@ -11,6 +11,7 @@ import {
 	readLedgerEntries,
 	estimateMessageTokens,
 	markRecalled,
+	markRecallCopy,
 } from "./layer-kernel-offload";
 import * as observability from "./observability";
 import { loadConfig } from "./config";
@@ -694,6 +695,7 @@ export default function contextBudget(pi) {
 
 			const parts = [`Recalled ${matches.length} of ${entries.length} ledger entries${params.query ? ` (query: "${params.query}")` : ""}:`];
 			let total = 0;
+			const emittedIds: string[] = []; // entries whose content was actually re-injected → recall-copy registry (§recall-copy)
 			for (const e of matches) {
 				const body = typeof e.content === "string" ? e.content : JSON.stringify(e.content);
 				// Per-entry cap applies only when the body actually exceeds it — never truncate
@@ -705,18 +707,24 @@ export default function contextBudget(pi) {
 					if (!thinkUnbalanced(body, PER_ENTRY_CAP)) {
 						total += PER_ENTRY_CAP;
 						parts.push(`\n### ${e.id} (${e.role})\n${body.slice(0, PER_ENTRY_CAP)} …[truncated — narrow the query, fetch by id, or query the kernel variable for the rest]`);
+						emittedIds.push(e.id); // partial content is present in context either way
 					} else {
 						total += body.length;
 						parts.push(`\n### ${e.id} (${e.role})\n${body}`);
+						emittedIds.push(e.id);
 					}
 				} else if (total + body.length <= TOTAL_CAP) {
 					total += body.length;
 					parts.push(`\n### ${e.id} (${e.role})\n${body}`);
+					emittedIds.push(e.id);
 				} else {
 					// Total budget spent — stop emitting further entries.
 					break;
 				}
 			}
+			// §recall-copy: mark only what was actually emitted above as having a live in-context copy
+			markRecallCopy(sessionId, emittedIds);
+
 			parts.push("\nℹ️ Entries containing `{$blob: path}` reference raw binary payloads (images) stored at those paths — read them with the python tool if needed.");
 			return { content: [{ type: "text", text: parts.join("\n") }] };
 		},

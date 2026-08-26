@@ -2,10 +2,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import * as fs from "fs";
 import {
     HOT_TTL_MS,
+    RECALL_COPY_TTL_MS,
     OFFLOAD_DIR,
     getHotRecalledIds,
+    getRecallCopies,
     ledgerPathForSession,
     markRecalled,
+    markRecallCopy,
     offloadStaleTurns,
 } from "../layer-kernel-offload.js";
 
@@ -93,5 +96,53 @@ describe("offloadStaleTurns respects recall-hot (§recall-hot behavioral)", () =
         const archivedIds = new Set(lines.map((l: string) => JSON.parse(l).id as string));
         expect(archivedIds.has(ids[0])).toBe(true); // protection expired → unit 0 offloaded again
         expect(archivedIds.has(ids[1])).toBe(true);
+    });
+});
+
+describe("recall-copy registry (§recall-copy)", () => {
+    it("marks ids as having a live in-context copy and returns them within TTL", () => {
+        const now = 5_000_000;
+        markRecallCopy("csA", ["user-u1"], now);
+        expect([...getRecallCopies("csA", now)]).toEqual(["user-u1"]);
+    });
+
+    it("expires copies after RECALL_COPY_TTL_MS (explicit clock)", () => {
+        const now = 6_000_000;
+        markRecallCopy("csB", ["toolResult-t9"], now);
+        expect(getRecallCopies("csB", now + RECALL_COPY_TTL_MS - 1).size).toBe(1); // still live just before TTL
+        expect([...getRecallCopies("csB", now + RECALL_COPY_TTL_MS + 1)]).toEqual([]); // gone after TTL — the tool-result message has likely aged out itself
+    });
+
+    it("keeps sessions isolated (prefix scoping)", () => {
+        const now = 7_000_000;
+        markRecallCopy("csC1", ["shared-id"], now);
+        expect(getRecallCopies("csC2", now).size).toBe(0); // never leaks another session's copy state
+    });
+
+    it("skips empty ids (defensive)", () => {
+        const now = 8_000_000;
+        markRecallCopy("csD", ["", "ok-1"], now);
+        expect([...getRecallCopies("csD", now)]).toEqual(["ok-1"]);
+    });
+
+    it("re-marking refreshes the timestamp (copy re-emitted → live again)", () => {
+        const t0 = 9_000_000;
+        markRecallCopy("csE", ["user-u2"], t0);
+        // First copy would have expired…
+        expect(getRecallCopies("csE", t0 + RECALL_COPY_TTL_MS + 1).size).toBe(0);
+        // …but a second budget.recall emission re-marks it → live from the new timestamp
+        markRecallCopy("csE", ["user-u2"], t0 + RECALL_COPY_TTL_MS + 5);
+        // One full TTL after the ORIGINAL mark it would be gone — but alive until one TTL past the re-mark
+        expect(getRecallCopies("csE", t0 + RECALL_COPY_TTL_MS * 2 - 1).size).toBe(1);
+    });
+
+    it("mark prunes expired entries map-wide (bounded across long-lived sessions)", () => {
+        const t0 = 10_000_000;
+        markRecallCopy("csOld", ["stale-entry"], t0);
+        expect(getRecallCopies("csOld", t0).size).toBe(1);
+        // A later mark in a different session prunes the expired one as part of its sweep
+        markRecallCopy("csNew", ["fresh-entry"], t0 + RECALL_COPY_TTL_MS + 1);
+        expect(getRecallCopies("csOld", t0 + RECALL_COPY_TTL_MS + 1).size).toBe(0); // pruned on the later mark
+        expect([...getRecallCopies("csNew", t0 + RECALL_COPY_TTL_MS + 1)]).toEqual(["fresh-entry"]); // new entry survives its own sweep
     });
 });

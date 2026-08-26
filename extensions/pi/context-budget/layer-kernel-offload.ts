@@ -400,3 +400,42 @@ export function getHotRecalledIds(sessionId: string, now: number = Date.now()): 
     }
     return hot;
 }
+
+// ── Recall-copy registry (§recall-copy) ────────────────────────────────
+// markRecalled protects the ORIGINAL turn (ledger/unit ids) from immediate re-archiving.
+// But budget.recall also creates a second, independent copy of that content: it is emitted
+// into context as tool-result text and persists in the session until THAT new message ages
+// out of the recent window. Without tracking this, nothing marks "this offloaded entry has
+// become live again" — compaction decisions can't see it, and repeated recall queries happily
+// re-fetch content that is already visible above (loop fuel). This registry records which
+// ledger ids were last emitted by budget.recall; RECALL_COPY_TTL_MS approximates how long the
+// tool-result message stays in-context (same recent-window approximation as HOT_TTL_MS).
+// Keys share recalledHot's `${sessionId}::${id}` prefix scheme → same session isolation.
+
+export const RECALL_COPY_TTL_MS = 15 * 60_000;
+const recallCopies = new Map<string, number>(); // `${sessionId}::${ledgerId}` → last-emitted-at epoch ms
+
+/**
+ * Mark ledger entry ids as having a live copy in context (emitted by budget.recall).
+ * Call only with entries ACTUALLY included in the tool response — not matches dropped by
+ * the total char cap, and note that per-entry-capped truncations still count: partial content
+ * is present either way. The registry is an approximation for consumers, never a guarantee.
+ */
+export function markRecallCopy(sessionId: string, ids: readonly string[], ts: number = Date.now()): void {
+    const prefix = `${sessionId}::`;
+    for (const id of ids) if (id) recallCopies.set(prefix + id, ts);
+    // Keep the map bounded across long-lived sessions — prune with the same clock as the mark.
+    for (const [key, t] of recallCopies) if (ts - t > RECALL_COPY_TTL_MS) recallCopies.delete(key);
+}
+
+/** Ledger ids that currently have a live copy in context for `sessionId` (within RECALL_COPY_TTL_MS). Expired entries are dropped on read. */
+export function getRecallCopies(sessionId: string, now: number = Date.now()): Set<string> {
+    const prefix = `${sessionId}::`;
+    const copies = new Set<string>();
+    for (const [key, t] of recallCopies) {
+        if (!key.startsWith(prefix)) continue; // session isolation — never leak another session's copy state
+        if (now - t > RECALL_COPY_TTL_MS) { recallCopies.delete(key); continue; } // the tool-result message has likely aged out / been archived itself
+        copies.add(key.slice(prefix.length));
+    }
+    return copies;
+}
