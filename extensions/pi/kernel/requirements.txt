@@ -2,3 +2,4 @@
 # Installed automatically into ./venv on first use (see index.ts bootstrapVenv).
 jupyter_client>=8.6
 ipykernel>=6.29
+dill>=0.3.7
