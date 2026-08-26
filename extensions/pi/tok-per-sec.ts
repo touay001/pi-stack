@@ -15,7 +15,7 @@
  *   seg1  session token stats + context %/(window) + (thinking level when
  *         the model reasons; W/$ only when nonzero — local stacks show
  *         exactly the mock's segments)
- *   seg3  observability: tok/s (avg) · ⟳N · used/win % · gauge · EOS LED
+ *   seg3  observability: elapsed tok/s (avg) · ⟳N · used/win % · gauge · EOS LED
  *   line2 cwd (~-shortened) + git branch, model name right-aligned
  *   line2 cwd (full path) + git branch, model name right-aligned
  *   line3 extension statuses via footerData, one dim truncated line —
@@ -29,7 +29,9 @@
  * archaeology.
  *
  * Shared segments (both modes):
- *   tok/s (avg)  generation speed, wall-clock between turn_start/message_end
+ *   tok/s (avg)  generation speed, wall-clock between turn_start/message_end;
+ *                prefixed by that wall-clock window's elapsed time (e.g.
+ *                `12.4s 29.0 tok/s`), so the speed figure has its denominator
  *   ⟳N           compaction count — bold accent; the paging meter, a tick
  *                means older material moved behind the recall tool
  *   used/win %▓░ context usage, threshold-colored (green/orange/red bands)
@@ -171,6 +173,7 @@ function eosLed(theme: Theme, lastStopReason: string | undefined): string {
 
 export default function tokPerSec(pi: ExtensionAPI): void {
   let lastTokS = 0;
+  let lastElapsedSec = 0; // window the current tok/s was measured over
   let totalOutputTokens = 0;
   let totalGenSeconds = 0;
   let messageCount = 0;
@@ -197,6 +200,7 @@ export default function tokPerSec(pi: ExtensionAPI): void {
     const elapsedSec = Math.max(0.001, (end - start) / 1000);
 
     lastTokS = output / elapsedSec;
+    lastElapsedSec = elapsedSec;
     totalOutputTokens += output;
     totalGenSeconds += elapsedSec;
     messageCount += 1;
@@ -212,6 +216,7 @@ export default function tokPerSec(pi: ExtensionAPI): void {
     // summarized/discarded, so incremental averages would be skewed by
     // pre-compaction data that no longer exists in ctx.sessionManager.
     lastTokS = 0;
+    lastElapsedSec = 0;
     totalOutputTokens = 0;
     totalGenSeconds = 0;
     messageCount = 0;
@@ -223,10 +228,19 @@ export default function tokPerSec(pi: ExtensionAPI): void {
   // Initial paint + footer installation (or widget publish) after resume.
   pi.on("session_start", (_event, ctx) => publish(ctx));
 
+  /** Compact wall-clock duration for the tok/s window: `8.4s`, `1m04s`. */
+  function formatElapsed(sec: number): string {
+    if (sec < 60) return `${sec.toFixed(1)}s`;
+    const m = Math.floor(sec / 60);
+    const s = Math.round(sec % 60);
+    // carry a 60s round-up into the minutes
+    return s === 60 ? `${m + 1}m00s` : `${m}m${s.toString().padStart(2, "0")}s`;
+  }
+
   /** tok/s text, shared by both layouts. */
   function tokText(): string {
     if (lastTokS <= 0) return "";
-    let t = `${lastTokS.toFixed(1)} tok/s`;
+    let t = `${formatElapsed(lastElapsedSec)} ${lastTokS.toFixed(1)} tok/s`;
     if (messageCount > 1 && totalGenSeconds > 0) {
       t += ` (avg ${(totalOutputTokens / totalGenSeconds).toFixed(1)})`;
     }

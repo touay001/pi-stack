@@ -16,7 +16,7 @@
  * console, matching §2.1's transparency goal without drowning logs.
  */
 
-import type { BudgetState } from "./budget-manager";
+import type { BudgetState } from "./budget-manager.js";
 
 // ---------------------------------------------------------------------------
 // Event schema definitions (typed unions for structured logging)

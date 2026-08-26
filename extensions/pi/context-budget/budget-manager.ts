@@ -1,6 +1,6 @@
-import { estimateTotalInput, type EstimationResult } from "./token-estimator";
-import * as observability from "./observability";
-import { applyModelOverrides, loadConfig } from "./config";
+import { estimateTotalInput, type EstimationResult } from "./token-estimator.js";
+import * as observability from "./observability.js";
+import { applyModelOverrides, loadConfig } from "./config.js";
 
 const DEFAULT_CONTEXT_WINDOW = 131_072;
 const SAFETY_MARGIN_PCT = 0.05;
@@ -247,12 +247,4 @@ export class ContextBudgetManager {
 
 export function initializeBudgetManager(config: ManagerConfig): ContextBudgetManager {
 	return new ContextBudgetManager(config);
-}
-
-export function getActiveManager(): ContextBudgetManager | null {
-	return null;
-}
-
-export function resetAllTracking(): void {
-	// Reset wrapper hooks here
 }

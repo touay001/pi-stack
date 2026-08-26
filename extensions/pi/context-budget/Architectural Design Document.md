@@ -163,8 +163,6 @@ export class ContextBudgetManager {
 }
 
 export function initializeBudgetManager(cfg: any) { return new ContextBudgetManager(cfg); }
-export function getActiveManager() { return null; }
-export function resetAllTracking() {}
 Use code with caution.3.2 Automated Framework Interceptor (index.ts)Handles the runtime intercept logic, updates deficits continuously, manages the 3B background context task, and injects the dynamic RAG manifest cleanly.typescriptimport type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { BudgetState, initializeBudgetManager } from "./budget-manager";
@@ -285,8 +283,10 @@ export default function contextBudget(pi: ExtensionAPI): void {
 				dynamicDeficit -= pr.tokensFreed;
 			}
 		}
-		// Layer 4 Pass: Core Kernel-Persistent RAG Offload Eviction
-		if (dynamicDeficit > 0 || evaluation.recommendCompaction) {
+		// Layer 4 Pass: Core Kernel-Persistent RAG Offload Eviction — gated by the per-session anti-loop
+		// throttle (mitigation-throttle.ts): min-gap between recorded passes + stall cooldown; a deficit
+		// deepening >= x1.25 since the last pass bypasses both, so real overflow is never starved.
+		if ((dynamicDeficit > 0 || evaluation.recommendCompaction) && l4ThrottleAllows(sessionId)) {
 			const offload = offloadStaleTurns(messages, sessionId, CONFIG.KEEP_RECENT_ON_OFFLOAD);
 			if (offload.archivedIds.size > 0) {
 				staleTurnsTracked = messages.filter(m => {
@@ -310,8 +310,14 @@ export default function contextBudget(pi: ExtensionAPI): void {
 				timestamp: Date.now(),
 				content: [{ type: "text", text: manifestHeaderMarkdown }]
 			};			
-			// FIX 1: Correctly spread arrays using index positional parameters [System, Manifest, ...Dialogue]
-			messages = [messages[0], manifestVirtualMessage, ...messages.slice(1)];
+			// Role-gated placement (verified against pi core agent-loop.js): emitContext passes
+			// conversation messages only — the system prompt lives separately on context.systemPrompt and never appears in this array,
+			// so [0] can be a user message on cold start. Insert after the last explicit "system" row if one exists; otherwise prepend at [0].
+			let insertAt = 0;
+			for (let k = messages.length - 1; k >= 0; k--) {
+				if ((messages[k] as { role?: string })?.role === "system") { insertAt = k + 1; break; }
+			}
+			messages.splice(insertAt, 0, manifestVirtualMessage);
 		}
 		if (manager) {
 			manager.syncPostMitigation(messages.length * 150); 
@@ -320,4 +326,68 @@ export default function contextBudget(pi: ExtensionAPI): void {
 	});
 }
 
-Key Functional Benefits & DefensesElimination of Text Loss Over Time: The primary coding model never interacts with nested narrative summaries. It handles crisp index parameters mapped to clean variable structures (_ctxstore_offloaded_session_id), ensuring zero semantic drift during long sessions.Deficit-Aware Operational Clearance: The extension forces resource reductions continuously through its pipeline until the token count drops below the 55% target boundary. This breaks the immediate transition loop that causes systems to freeze in the CRITICAL state.Hardware-Optimized VRAM Profile: By defining specific model target IDs (llama-3-3b-instruct), background context operations route seamlessly to your secondary low-wattage card, protecting your main GPU's performance profile.Resilient Loop Suppression: Injections like the Anti-Loop Sentinel Block anchor the model's focus to its structural instructions, forcing local models to step out of repetitive token loops when troubleshooting code or logs.
+Key Functional Benefits & DefensesElimination of Text Loss Over Time: The primary coding model never interacts with nested narrative summaries. It handles crisp index parameters mapped to clean variable structures (_ctxstore_offloaded_session_id), ensuring zero semantic drift during long sessions.Deficit-Aware Operational Clearance: The extension forces resource reductions continuously through its pipeline until the token count drops below the 55% target boundary. This breaks the immediate transition loop that causes systems to freeze in the CRITICAL state.Hardware-Optimized VRAM Profile: By defining specific model target IDs (llama-3-3b-instruct), background context operations route seamlessly to your secondary low-wattage card, protecting your main GPU's performance profile.Resilient Loop Suppression: Injections like the Anti-Loop Sentinel Block anchor the model's focus to its structural instructions, forcing local models to step out of repetitive token loops when troubleshooting code or logs. Beyond prompt-level sentinels, Layer-4 launches are now rate-limited in code (per-session throttle with min-gap and stall cooldown; deepening-deficit bypass), so a non-converging offload loop can no longer re-fire on every turn even if the model ignores the sentinel.
+
+## Kernel State Persistence & Session Resume — RESOLVED (2026-08-26)
+
+### Requirement (verbatim from todo.md; user spec 2026-08-25; header/status lines updated to reflect completion)
+
+## Kernel state persistence — session resume requirement (RESOLVED 2026-08-26)
+**Status:** IMPLEMENTED 2026-08-26 — see implementation record below. Moved here verbatim from todo.md per its own instruction.
+Supersedes the earlier Option A/B/C design sketch (2026-08-25, replaced by the canonical user requirement below).
+
+**Requirement (user spec, 2026-08-25):**
+
+I only need to restore the last N (~10) turns (plus system prompt / base instructions), provided the kernel restoration handles the state.
+
+How to structure session resume cleanly:
+
+1. **Minimal Working Payload** — on session resume, build the initial context window from:
+   - System Prompt + Harness Setup;
+   - The Living Manifest: pointing to all previously offloaded turns in `/tmp/pi_offload/<key>.jsonl`;
+   - The Last N Protected Turns: giving the model immediate, high-fidelity awareness of the active task and recent tool outputs.
+2. **Full Python Kernel Hydration** — restore the complete IPython kernel namespace state (variables, functions, imported modules, dataframes) to the exact moment of the snapshot.
+3. **The budget.recall Safety Net** — because the Living Manifest is included in the system block, the model remains aware of the missing turns. If it ever encounters an ambiguous reference to something discussed 100 turns ago, it can dynamically trigger `budget.recall` to pull just that specific unit back into the active context.
+
+What to watch out for:
+- **Tool-State Syncing:** ensure any local environment state (e.g., current working directory `os.getcwd()`, environment variables) is saved/restored alongside the IPython dill/pickle snapshot so the agent doesn't execute code in a mismatched directory.
+- **Unclosed Handles:** strip or re-initialize non-serializable objects (database connections, open file handles, subprocesses) during kernel serialization so the restore doesn't throw `BufferError` or `TypeError`.
+
+Goal: restoring Kernel State + Last N Turns + Living Manifest starts a resumed session with a clean, low-token working window (~5k–10k tokens) while maintaining total operational continuity.
+
+### Recommended approach (assistant-proposed — pending user sign-off)
+**Core principle:** the disk ledger is the source of truth for *content*; kernel hydration is an optimization you can lose. Every failure mode degrades gracefully around that.
+
+Locked-in design decisions:
+1. **Recall fallback chain** (`budget.recall`): live kernel var → disk ledger row (+ blob side file) → explicit "not found". JSONL already carries full fidelity on disk, so the safety net works with a dead kernel. Keystone decision — de-risks everything else.
+2. **Epoch-stamped ledger rows:** each snapshot bumps an epoch; rows carry their epoch. Manifest shows which rows have live backing vars vs "archive-only" (still recallable from disk). Table never lies about liveness.
+3. **Hydration scope = data only:** `_ctxstore_*` + DataFrames (>1 MB → parquet sidecars) + user-defined callables via dill. Skip module refs (re-import free at boot). Non-serializable objects go into a `meta.json` strip-list and surface as "⚠ variable dead — reload from X" rows, never silently nulled.
+4. **Snapshot policy:** periodic (activity-based) + clean shutdown; atomic temp-file+rename to `/tmp/pi_offload/<key>-snapshots/`; `meta.json` = epoch, python/package versions (validated on load), cwd, agent-mutated env-var *diff*, strip-list. No valid snapshot → explicit **payload-only mode**, never a silent half-state.
+5. **Resume payload sized token-first:** system + harness (fixed) → manifest rows for current epoch only → whole units from conversation tail until budget full; N=10 is an upper bound, not the rule; never split at tool-call boundaries. Measure real floor before committing to 5k–10k tokens.
+
+Build order — each phase ships value independently:
+- **Phase 1:** disk-first recall fallback + epoch field on ledger rows (small, TS-only, no pickle). Makes safety net crash-proof immediately.
+- **Phase 2:** resume payload builder (token-first last-N units + manifest) — pure TS, testable offline; "resume" works in payload-only mode with live kernel re-ingesting on demand.
+- **Phase 3:** snapshot/restore engine (scoped dill+parquet, atomic writes, meta.json validation) — heaviest surface, built last as an optimization layered on two proven paths.
+
+Explicit non-goals: full-namespace snapshots; silent stripping of unserializable objects; pickle machinery before Phase 1 exists.
+
+
+### Implementation record (delivered 2026-08-26)
+
+All three phases of the signed-off build order shipped and verified:
+
+**Phase 1 — Epoch plumbing (TS).** `readEpoch`/`bumpEpoch` (layer-kernel-offload.ts): sessions start at epoch 1; each SUCCESSFUL kernel snapshot bumps it (atomic write of `<key>.epoch.json`). Every offloaded ledger row is stamped with the epoch current at write time — rows ≤ the latest snapshot epoch are covered by on-disk kernel hydration, rows above exist only in the JSONL (still fully recallable). Disk-first recall fallback chain: budget.recall reads ONLY the JSONL ledger (+ `$blob` side files), so the safety net works with a dead kernel — the live-kernel hop was collapsed away because the ledger is strictly authoritative for content.
+
+**Phase 2 — Resume payload builder (TS).** `session-resume.ts::planResumeWindow`: token-first sizing of the resumed window — whole units from the conversation tail (unit = lead message + trailing toolResults, never split at tool-call boundaries), newest unit unconditional, `RESUME_MAX_UNITS` (10) an upper bound, `RESUME_WINDOW_RATIO × effectiveCapacity` (0.5) the budget. Resume detection (index.ts): first sighting of a session with a non-empty ledger in this process → window sized, overflow re-archived through the normal offload path, mode logged. With no kernel snapshot this is PAYLOAD-ONLY mode — continuity rides entirely on the disk ledger + budget.recall. `shouldSnapshot` provides the rate gate.
+
+**Phase 3 — Snapshot/restore engine (Python sidecar + TS orchestration).**
+- sidecar.py `snapshot`/`restore` ops over the JSON-lines protocol. Data-only hydration scope: values/callables via dill (per-key fallback exclusion for unpicklables), DataFrames/Series via parquet sidecars under `vars/` (atomic temp-with-`.parquet`-suffix + rename; dir created on first snapshot), modules SKIPPED (re-import free at boot), IPython builtins (exit/quit/open/ip/In/Out) never snapshotted.
+- `manifest.json` (vars index + previews) and `meta.json` written LAST, atomically: epoch, python/package versions, kernel cwd, env-var diff vs the sidecar baseline (agent mutations), strip-list. A snapshot becomes visible to restore only once meta.json exists — no silent half-states.
+- Restore validates meta: python major.minor and package-major drift → `degraded` warnings (continue, never abort); missing meta.json → explicit legacy flag. Tool-state syncing: kernel cwd chdir'd back, env diff re-applied. Strip-list returned to TS for manifest surfacing.
+- TS side: `SidecarClient.snapshot()`/`restore()` (serialized on the op queue, typed SnapshotResponse/RestoreReport); index.ts Layer 4c — activity-based (only after archival work), rate-limited (`kernelSnapshots.minGapMinutes`, default 10), fire-and-forget, and never boots a sidecar just to snapshot; epoch bumps on success. Restore-on-boot: the shared sidecar `onBoot` listener re-hydrates any active session that has a snapshot (idempotent; also covers explicit kernel `restart`).
+- Manifest truthfulness: the State Status column shows 🟢 live in kernel vs 📦 archive-only per actual sidecar liveness; stripped/dead variables surface as ⚠ reload-needed rows — never silently nulled.
+
+**Verification.** vitest: tests/session-resume.test.ts (12 cases — window planning incl. unit integrity, budget enforcement, maxUnits cap, newest-unit survival, system/manifest skip; rate gate; epoch store + ledger stamping). Python e2e (`npm run test:sidecar` → tests/sidecar_state_e2e.py, real sidecar + real kernels): populate → snapshot epoch 7 → restart (namespace wipe) → restore → assert values/lambda/dict/DataFrame(parquet) hydration, cwd + env-var re-application, module skip, builtins never resurrected, meta validation fields, ledger rows, legacy-snapshot degraded flag. ALL CHECKS PASSED (2026-08-26). `tsc --noEmit` clean.
+
+**Residuals.** pi's extension surface has no clean-shutdown hook — snapshots are activity-based only; worst case the last kernel-var state lags one turn behind, while the disk ledger still holds the content. First live-session resume in the wild should confirm the RESUME_WINDOW_RATIO sizing via the `[context-budget] session resume:` log line.

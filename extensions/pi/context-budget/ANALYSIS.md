@@ -19,7 +19,8 @@ pi.on("context")  ──► estimate (provider-aware char-ratio, anchored to las
        /tmp/pi_offload/<safeKey>.jsonl (+ base64 .b64 side-blobs >64KB)
      ──► kernel var _ctxstore_offloaded_<key> via SidecarClient (IPython)
      ──► turns replaced in messages[] with pointer stubs
-   Living Manifest rebuilt from ledger → virtual custom message after system prompt
+   Living Manifest rebuilt from ledger → virtual custom msg prepended at messages[0]
+   (role-gated insert; verified: no "system" row exists in this array — the system prompt lives outside it)
    (20-row display cap + "+N omitted")
 budget.recall tool  ← re-fetches full-fidelity entries from the JSONL via the
                       *tool-result* channel (stays in session; deliberately no

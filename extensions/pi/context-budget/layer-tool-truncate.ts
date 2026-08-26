@@ -16,7 +16,7 @@
  * opening and the tail where conclusions live; name the omission), so models
  * already accustomed to that pattern read them consistently.
  */
-import { countTokens } from "./token-counter";
+import { countTokens } from "./token-counter.js";
 
 // ---------------------------------------------------------------------------
 // Item model

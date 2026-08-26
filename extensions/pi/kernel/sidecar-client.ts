@@ -22,8 +22,8 @@
  * sidecar reaps its own kernel on stdin EOF.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { rm } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { rm, rename, cp } from "node:fs/promises";
+import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -49,9 +49,69 @@ const HERE = (() => {
 		return join(homedir(), ".pi", "agent", "extensions", "kernel");
 	}
 })();
-export const VENV_DIR = join(HERE, "venv");
+/**
+ * Resolve the kernel venv dir per XDG default (~/.local/state) or
+ * $XDG_STATE_HOME when set — OUTSIDE the package so pi's update path (which
+ * runs `git clean -fdx` on installed packages) can't wipe it. Mirrors
+ * resolveOffloadDir() in layer-kernel-offload.ts. A legacy venv previously
+ * built inside the package (join(HERE, "venv")) is moved into place once by
+ * migrateLegacyVenv(). Exported so tests/tools can locate it.
+ */
+export function resolveVenvDir(): string {
+	const base = process.env.XDG_STATE_HOME && process.env.XDG_STATE_HOME.trim() !== ""
+		? process.env.XDG_STATE_HOME
+		: (process.env.HOME || "/") + "/.local/state";
+	return join(base, "pi_stack", "venv");
+}
+
+// Back-compat const for any caller that reads VENV_DIR as a plain string.
+export const VENV_DIR = resolveVenvDir();
 export const VENV_PY = join(VENV_DIR, "bin", "python");
+
+/**
+ * Parameterized core of migrateLegacyVenv — exported for tests. Moves
+ * `legacy` to `target` unless a staged venv already occupies `target`
+ * (bin/python present) — in which case BOTH are left untouched: overwriting
+ * a staged venv through the cross-device cp fallback union-merges two venvs
+ * into a corrupt hybrid (duplicate dists, mismatched site-packages), which
+ * is strictly worse than leaving the regenerable legacy copy in place.
+ */
+export async function migrateLegacyVenvAt(
+	legacy: string,
+	target: string,
+): Promise<"moved" | "skipped-absent" | "skipped-staged"> {
+	if (!existsSync(legacy)) return "skipped-absent"; // already out of package — nothing to migrate
+	if (existsSync(join(target, "bin", "python"))) {
+		console.warn("[kernel] staged venv already present — leaving legacy in-package venv in place:", legacy);
+		return "skipped-staged";
+	}
+	mkdirSync(dirname(target), { recursive: true });
+	try {
+		await rename(legacy, target); // move preserves internal symlinks/pyvenv.cfg
+	} catch {
+		// cross-device — fall back to copy then remove
+		await cp(legacy, target, { recursive: true });
+		await rm(legacy, { recursive: true, force: true });
+	}
+	console.error("[kernel] migrated legacy in-package venv →", target);
+	return "moved";
+}
+
+/** One-time move of a legacy in-package venv (join(HERE,"venv")) into the XDG state dir. Safe to call repeatedly: no-op unless a legacy package-dir venv exists, and never clobbers an already-staged venv. Best-effort — bootstrapVenv() rebuilds if it can't migrate. */
+let _legacyVenvMigrated = false;
+export async function migrateLegacyVenv(): Promise<void> {
+	if (_legacyVenvMigrated) return;
+	_legacyVenvMigrated = true;
+	try {
+		await migrateLegacyVenvAt(join(HERE, "venv"), VENV_DIR);
+	} catch (err) {
+		// Best-effort; bootstrapVenv() builds a fresh one at the end.
+		console.warn(`[kernel] legacy venv migration skipped: ${String(err)}`);
+	}
+}
+
 export const SIDECAR = join(HERE, "sidecar.py");
+
 export const REQS = join(HERE, "requirements.txt");
 
 // ─── Sidecar protocol types ──────────────────────────────────────────────────
@@ -87,6 +147,40 @@ export interface VarsResponse {
 	vars?: VarsEntry[] | null;
 	vars_truncated?: boolean;
 	raw?: string;
+}
+
+/** Summary of a kernel-state snapshot (sidecar `snapshot` op). */
+export interface SnapshotResponse {
+	id: string;
+	ok: boolean;
+	status: string;
+	dir?: string;
+	epoch?: number;
+	vars?: number;
+	parquet_vars?: number;
+	dill_bytes?: number;
+	skipped?: string[];
+	ledgered?: boolean;
+	error?: string;
+}
+
+/** Summary of a kernel-state restore (sidecar `restore` op). */
+export interface RestoreReport {
+	id: string;
+	ok: boolean;
+	status: string;
+	dir?: string;
+	count?: number;
+	restored?: string[];
+	failed?: Array<{ what: string; reason: string }>;
+	ledgered?: boolean;
+	epoch?: number | null;
+	/** Version/cwd/meta warnings — restore proceeded, but not pristine. */
+	degraded?: string[];
+	cwd_restored?: boolean;
+	/** Objects excluded at snapshot time (modules, open handles, …). */
+	strip_list?: Array<{ name: string; reason: string }>;
+	error?: string;
 }
 
 interface Pending {
@@ -184,11 +278,17 @@ function runCmd(cmd: string, args: string[], timeoutMs: number): Promise<{ code:
 }
 
 /**
+ * First-use venv creation at VENV_DIR + install of the shipped REQS.
  * uv with the system interpreter first; if wheels are missing there
  * (e.g. pyzmq on a very fresh CPython), uv with a managed 3.12; finally
  * plain python3 -m venv. Each failed attempt is wiped before the next.
+ * Exported so kernel/index.ts (the python tool) shares the same venv and
+ * bootstrap path instead of carrying a private copy.
  */
-async function bootstrapVenv(notify?: (msg: string) => void): Promise<void> {
+export async function bootstrapVenv(notify?: (msg: string) => void): Promise<void> {
+	// Move a legacy in-package venv into the XDG state dir BEFORE checking for
+	// an existing one, so we never rebuild a venv that was just relocated.
+	await migrateLegacyVenv();
 	if (existsSync(VENV_PY)) return;
 	const say = (m: string) => {
 		try {
@@ -296,6 +396,22 @@ export class SidecarClient {
 	async vars(): Promise<VarsResponse> {
 		const state = await this.ensureState();
 		return this.serialize(() => this.request<VarsResponse>(state, "vars"));
+	}
+
+	/**
+	 * Snapshot the kernel's user namespace to `dir` (dill + parquet sidecars +
+	 * manifest.json + meta.json). Serialized like run/vars; the sidecar executes
+	 * the snapshot template inside the kernel.
+	 */
+	async snapshot(opts: { dir: string; ledgerFile?: string | null; epoch?: number; timeout?: number }): Promise<SnapshotResponse> {
+		const state = await this.ensureState();
+		return this.serialize(() => this.request<SnapshotResponse>(state, "snapshot", { ...opts }));
+	}
+
+	/** Restore a snapshot produced by `snapshot` back into the kernel namespace. */
+	async restore(opts: { dir: string; ledgerFile?: string | null; timeout?: number }): Promise<RestoreReport> {
+		const state = await this.ensureState();
+		return this.serialize(() => this.request<RestoreReport>(state, "restore", { ...opts }));
 	}
 
 	async restart(): Promise<{ ok: boolean; status: string; error?: string; kernel_pid?: number | null }> {

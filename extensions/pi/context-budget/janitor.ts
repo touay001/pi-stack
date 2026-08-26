@@ -27,8 +27,8 @@
 
 import { createHash } from "node:crypto";
 
-import { readLedgerEntries, appendLedgerEntries, ledgerPathForSession } from "./layer-kernel-offload";
-import type { ContextBudgetConfig } from "./config";
+import { readLedgerEntries, appendLedgerEntries, ledgerPathForSession } from "./layer-kernel-offload.js";
+import type { ContextBudgetConfig } from "./config.js";
 
 // ---------------------------------------------------------------------------
 // Minimal structural slice of pi's ExtensionContext — kept dependency-free so this

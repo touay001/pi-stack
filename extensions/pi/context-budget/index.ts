@@ -1,7 +1,7 @@
-import { initializeBudgetManager } from "./budget-manager";
-import { SourceCategory } from "./layer-compression";
-import { pruneMemories, withLedgerData, setAccessLedgerCap } from "./layer-memory-prune";
-import { truncateToolResults } from "./layer-tool-truncate";
+import { initializeBudgetManager, type ContextBudgetManager } from "./budget-manager.js";
+import { SourceCategory } from "./layer-compression.js";
+import { pruneMemories, withLedgerData, setAccessLedgerCap, type MemoryItem } from "./layer-memory-prune.js";
+import { truncateToolResults, type ToolResultItem } from "./layer-tool-truncate.js";
 import {
 	offloadStaleTurns,
 	getOffloadedIds,
@@ -12,14 +12,101 @@ import {
 	estimateMessageTokens,
 	markRecalled,
 	markRecallCopy,
-} from "./layer-kernel-offload";
-import * as observability from "./observability";
-import { loadConfig } from "./config";
-import { maybeRunJanitor } from "./janitor";
-import { getSharedSidecarClient } from "../kernel/sidecar-client";
+	getRecallCopies,
+	partitionByLiveCopy,
+	RECALL_COPY_TTL_MS,
+	ledgerPathForSession,
+	readEpoch,
+	bumpEpoch,
+	snapshotDirForSession,
+	OFFLOAD_DIR,
+	migrateLegacyOffload,
+} from "./layer-kernel-offload.js";
+import * as observability from "./observability.js";
+import { loadConfig } from "./config.js";
+import { maybeRunJanitor } from "./janitor.js";
+import { getSharedSidecarClient, type SidecarClient, type RestoreReport } from "../kernel/sidecar-client.js";
+import { extractManifestGist } from "./manifest-gist.js";
+import { ANTI_LOOP_DEFAULTS, MitigationThrottle, type ThrottleVerdict } from "./mitigation-throttle.js";
+import { planResumeWindow, shouldSnapshot } from "./session-resume.js";
 
-import { promises as fsp } from "node:fs";
+import { promises as fsp, existsSync } from "node:fs";
 import * as path from "path";
+
+// ---------------------------------------------------------------------------
+// Structural slices of pi's runtime types — the extension loads inside pi's
+// process and pi's framework types are not a build dependency here (house
+// rule: node-builtins-only at runtime; framework shapes kept structural,
+// same style as janitor.ts's JanitorCtx).
+// ---------------------------------------------------------------------------
+
+interface PiContentBlock {
+	type?: string;
+	text?: string;
+	thinking?: string;
+	[key: string]: unknown;
+}
+
+interface PiMessage {
+	role?: string;
+	customType?: string;
+	content?: string | PiContentBlock[];
+	timestamp?: number;
+	id?: string;
+	toolCallId?: string;
+	sourceRef?: string;
+	lastAccessedAt?: number;
+	accessCount?: number;
+	[key: string]: unknown;
+}
+
+interface PiSessionManager {
+	getSessionId(): string;
+	getCwd?(): string;
+	getSessionFile?(): string | undefined;
+}
+
+interface PiContext {
+	sessionManager: PiSessionManager;
+	model?: { id?: string; contextWindow?: number } | null;
+	/** Present on pi's context event — the janitor resolves digest models through it. */
+	modelRegistry?: any;
+	getContextUsage(): { tokens?: number | null; contextWindow?: number } | null | undefined;
+	ui?: { setStatus?(key: string, text: string): void };
+	cwd?: string;
+}
+
+interface PiContextEvent {
+	messages: PiMessage[];
+}
+
+interface PiProviderRequestEvent {
+	payload?: Record<string, any> | null;
+}
+
+interface PiToolResult {
+	content: Array<{ type: string; text: string }>;
+}
+
+interface PiToolParams {
+	query?: string;
+	id?: string;
+	limit?: number;
+}
+
+interface PiExtensionApi {
+	on(event: "context", handler: (event: PiContextEvent, ctx: PiContext) => Promise<{ messages: PiMessage[] } | undefined>): void;
+	on(event: "before_provider_request", handler: (event: PiProviderRequestEvent, ctx: PiContext) => Record<string, any> | undefined): void;
+	registerTool(tool: {
+		name: string;
+		label: string;
+		description: string;
+		promptSnippet: string;
+		promptGuidelines: string[];
+		parameters: unknown;
+		execute: (toolCallId: string, params: PiToolParams, signal: unknown, onUpdate: unknown, ctx: PiContext) => Promise<PiToolResult>;
+	}): void;
+}
 
 // Thresholds (warning / critical / recovery line / mitigation target) live in
 // config.ts — single source of truth; the manager resolves them per model at construction.
@@ -53,6 +140,11 @@ export const CONFIG = {
 	// which surfaces as random "Response was truncated" on near-full turns.
 	// 1.0 = disabled (original behavior); ~0.90 counters the over-estimate bias.
 	PROMPT_ESTIMATE_CORRECTION: 0.9, // experiment — revert to 1.0 if it causes overrun
+	// Session resume (kernel state persistence, Phase 2): a resumed window keeps
+	// whole units from the conversation tail — the token budget is the real
+	// driver, RESUME_MAX_UNITS is only an upper bound (user spec: "last N (~10)").
+	RESUME_MAX_UNITS: 10,
+	RESUME_WINDOW_RATIO: 0.5, // resume window budget as a fraction of effective capacity
 };
 
 // Layer knobs come from the shared config (config.json overrides DEFAULT_CONFIG).
@@ -62,13 +154,65 @@ observability.setStateTransitionLogging(cfg.observability.logStateTransitions);
 	observability.setLayerActivationLogging(cfg.observability.logLayerActivations);
 setAccessLedgerCap(cfg.memoryPruning.maxTrackedAccesses);
 
+// Anti-loop guard state for Layer-4 launches, keyed by session id (one throttle per
+// session so concurrent sessions can't starve each other's offload waves).
+const l4Throttles = new Map<string, MitigationThrottle>();
+function getL4Throttle(sessionId: string): MitigationThrottle {
+	let t = l4Throttles.get(sessionId);
+	if (!t) { t = new MitigationThrottle(); l4Throttles.set(sessionId, t); }
+	return t;
+}
+
+// ── Session-resume bookkeeping (kernel state persistence) ──────────────
+/** Sessions observed in this process — first sighting with a non-empty ledger = resume. */
+const sessionsSeen = new Set<string>();
+/** Sessions whose resume window was already sized this process. */
+const resumedSessions = new Set<string>();
+/** Most recent session id — the restore-on-boot target. */
+let lastSessionId: string | null = null;
+/** Per-session rate-limit anchor for activity-based kernel snapshots. */
+const lastSnapshotAt = new Map<string, number>();
+/** Last snapshot's strip list (manifest ⚠ dead-variable rows). */
+const snapshotReports = new Map<string, { skipped: string[] }>();
+/** Last restore report (manifest ⚠ rows + degraded notes). */
+const restoreReports = new Map<string, RestoreReport>();
+
+/**
+ * Layer 4c — background kernel-state snapshot (session resume Phase 3).
+ * Activity-based (only after archival work), rate-limited per session, and
+ * never boots a sidecar: a snapshot rides an already-live kernel or skips.
+ * On success the session epoch bumps — ledger rows written afterwards carry
+ * the new epoch (rows ≤ snapshot epoch are covered by disk hydration).
+ */
+async function maybeSnapshotKernel(sessionId: string): Promise<void> {
+	if (!cfg.kernelSnapshots?.enabled) return;
+	const client = getSharedSidecarClient();
+	if (!client.isAlive()) return; // payload-only session — nothing to snapshot
+	if (!shouldSnapshot(Date.now(), lastSnapshotAt.get(sessionId), cfg.kernelSnapshots.minGapMinutes * 60_000)) return;
+
+	const epoch = readEpoch(sessionId);
+	const res = await client.snapshot({
+		dir: snapshotDirForSession(sessionId),
+		ledgerFile: ledgerPathForSession(sessionId),
+		epoch,
+	});
+	if (!res.ok) {
+		console.warn(`[context-budget] kernel snapshot failed: ${res.error ?? res.status}`);
+		return; // lastSnapshotAt NOT recorded → retry on the next archival pass
+	}
+	lastSnapshotAt.set(sessionId, Date.now());
+	const next = bumpEpoch(sessionId, "kernel snapshot");
+	snapshotReports.set(sessionId, { skipped: res.skipped ?? [] });
+	console.info(`[context-budget] kernel snapshot: ${res.vars ?? 0} vars (${res.parquet_vars ?? 0} parquet, ${res.dill_bytes ?? 0} B dill), epoch ${epoch} → ${next}; stripped: ${res.skipped?.length ? res.skipped.join(", ") : "none"}`);
+}
+
 /** Manifest messages use a dedicated type — progress-buffer.ts defensively strips
  *  every `pi-stack.progress_buffer` message, so sharing that type would delete
  *  the Living Manifest before it ever reaches the model. */
 const MANIFEST_CUSTOM_TYPE = "pi-stack.context_budget_manifest";
 
 /** Compact k/M formatting for footer token estimates (mirrors pi's style). */
-function fmtTokens(n) {
+function fmtTokens(n: number): string {
 	if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
 	if (n >= 1_000) return `${Math.round(n / 1_000)}k`;
 	return `${n}`;
@@ -84,7 +228,7 @@ let recallCount = 0;
  */
 
 
-function updateFooterStatus(ctx) {
+function updateFooterStatus(ctx: PiContext): void {
 	try {
 		const sessionId = ctx?.sessionManager?.getSessionId?.();
 		if (!sessionId) return;
@@ -103,9 +247,9 @@ function updateFooterStatus(ctx) {
 	}
 }
 
-let manager = null;
+let manager: ContextBudgetManager | null = null;
 
-function getMessageTextLength(m) {
+function getMessageTextLength(m: PiMessage): number {
 	if (!m || !m.content) return 0;
 	if (typeof m.content === "string") return m.content.length;
 	if (Array.isArray(m.content)) {
@@ -117,7 +261,7 @@ function getMessageTextLength(m) {
 	return 0;
 }
 
-function getSourceCategory(m) {
+function getSourceCategory(m: PiMessage): SourceCategory {
 	if (!m) return SourceCategory.GENERAL_TEXT;
 	switch (m.customType ?? m.role) {
 		case "system":
@@ -141,8 +285,8 @@ function getSourceCategory(m) {
  * results of tool calls the model is actively using destroys its observations
  * mid-task and triggers re-run loops.
  */
-function recentProtectedIds(messages, keepUnits, tokenBudget) {
-	const ids = new Set();
+function recentProtectedIds(messages: PiMessage[], keepUnits: number, tokenBudget: number): Set<string> {
+	const ids = new Set<string>();
 	let units = 0;
 	let tokens = 0;
 	let i = messages.length - 1;
@@ -162,7 +306,7 @@ function recentProtectedIds(messages, keepUnits, tokenBudget) {
 	return ids;
 }
 
-function collectToolItems(messages, protectedIds) {
+function collectToolItems(messages: PiMessage[], protectedIds?: Set<string>): ToolResultItem[] {
 	// pi's tool results use role "toolResult" (NOT "tool") — see pi's
 	// convertToLlm/messages.js. Matching "tool" matched nothing, which is
 	// why Layer 1 never freed a single token.
@@ -171,8 +315,8 @@ function collectToolItems(messages, protectedIds) {
 	// resolves them against `messages` directly. The previous filter().map()
 	// form produced indexes into the *filtered* list, so stubs were written
 	// onto arbitrary wrong messages (e.g. assistants losing their toolCall blocks).
-	const prot = protectedIds ?? new Set();
-	const items = [];
+	const prot = protectedIds ?? new Set<string>();
+	const items: ToolResultItem[] = [];
 	for (let i = 0; i < messages.length; i++) {
 		const m = messages[i];
 		if (!m || m.role !== "toolResult") continue;
@@ -192,7 +336,7 @@ function collectToolItems(messages, protectedIds) {
 	return items;
 }
 
-function applyToolTruncations(messages, finalById) {
+function applyToolTruncations(messages: PiMessage[], finalById: Map<string, string>): void {
 	for (const [id, newContent] of finalById) {
 		const parts = id.split("-");
 		if (parts.length === 2 && parts[0] === "toolResult") { // role is "toolResult" in pi
@@ -204,10 +348,10 @@ function applyToolTruncations(messages, finalById) {
 	}
 }
 
-function collectMemoryItems(messages) {
+function collectMemoryItems(messages: PiMessage[]): MemoryItem[] {
 	return messages
 	.filter((m) => m && m.customType === "pi-stack.progress_buffer")
-	.map((m, i) => {
+	.map((m, i): MemoryItem | null => {
 		const text = typeof m.content === "string" ? m.content : (Array.isArray(m.content)
 		? m.content.filter(c => c && c.type === "text").map(c => c.text || "").join("\n")
 		: "");
@@ -222,10 +366,10 @@ function collectMemoryItems(messages) {
 		 protected: false,
 		};
 	})
-	.filter((x) => x !== null);
+	.filter((x): x is MemoryItem => x !== null);
 }
 
-function applyMemoryPruning(messages, prunedIds) {
+function applyMemoryPruning(messages: PiMessage[], prunedIds: Set<string>): PiMessage[] {
 	return messages.filter((m, i) => !prunedIds.has(`${m.role}-${i}`));
 }
 
@@ -236,7 +380,7 @@ function applyMemoryPruning(messages, prunedIds) {
 	/** Re-clamp fires every request while pi's estimate stays stale — warn once. */
 	const reClampSeen = new Set<string>(); // session ids already diagnosed for a re-clamp (keeps the log tidy)
 
-async function syncEntriesToKernel(client, varName, entries, ctx) {
+async function syncEntriesToKernel(client: SidecarClient, varName: string, entries: Array<Record<string, unknown>>, ctx: PiContext): Promise<void> {
 	const code = `${varName} = ${JSON.stringify(entries)}`;
 	try {
 		await client.run(code, 30);
@@ -245,14 +389,14 @@ async function syncEntriesToKernel(client, varName, entries, ctx) {
 	}
 }
 
-async function refreshIPythonContextStore(sessionId, ctx) {
+async function refreshIPythonContextStore(sessionId: string, ctx: PiContext): Promise<string> {
 	try {
 		const key = safeSessionKey(sessionId);
 
 		const entries = readLedgerEntries(sessionId);
 		if (entries.length === 0) return ""; // no ledger or empty — nothing to inject
 
-		let client;
+		let client: SidecarClient | undefined;
 		try {
 			client = getSharedSidecarClient();
 		} catch (err) {
@@ -275,27 +419,49 @@ async function refreshIPythonContextStore(sessionId, ctx) {
 		// H1: offloaded content (bash pipelines, code) may contain `|` or backticks,
 		// which would corrupt the markdown table — escape them in every cell.
 		const escapeCell = (s: string) => s.replace(/([|`])/g, "\\$1");
+		// Liveness truthfulness (session resume): a row has live kernel backing only
+		// while the sidecar is actually alive (entries sync into the kernel var on
+		// every refresh); otherwise it is archive-only — still fully recallable from
+		// the disk ledger, and the table must never lie about that.
+		const liveStatus = client?.isAlive() ? "🟢 live in kernel" : "📦 archive-only — recall from disk";
 		shown.forEach((e, idx) => {
 			const absoluteIndex = hidden + idx;
 			if (e.kind === "summary") {
 				// Janitor digest row — one compact pointer per batch of archived entries.
 				const n = Array.isArray(e.sourceIds) ? e.sourceIds.length : 0;
 				const gistSource = typeof e.text === "string" ? e.text : JSON.stringify(e);
-				const gistSummary = escapeCell(gistSource.substring(0, 50).replace(/\n/g, " ")) + "...";
-				manifestLines += `| \`${varName}[${absoluteIndex}]\` | 🧾 janitor digest of ${n} archived entries — ${gistSummary} | 🔒 Immutable Memory Node |\n`;
+				// Role-aware extraction — digest rows are prose so they take the plain-text path.
+				const gistSummary = escapeCell(extractManifestGist(gistSource));
+				manifestLines += `| \`${varName}[${absoluteIndex}]\` | 🧾 janitor digest of ${n} archived entries — ${gistSummary} | ${liveStatus} |\n`;
 				return;
 			}
 			// Ledger content may be an object (serialized content blocks) — coerce to string first.
 			const gistSource = typeof e.text === "string" ? e.text
 				: typeof e.content === "string" ? e.content
 				: JSON.stringify(e.content ?? e);
-			const gistSummary = escapeCell(gistSource.substring(0, 50).replace(/\n/g, " ")) + "...";
+			// Role-aware extraction — visible text beats thinking; skips JSON trace prefixes.
+			const gistSummary = escapeCell(extractManifestGist(gistSource));
 			// e.role is not guaranteed on the ledger entry shape — guard before use.
 			const roleLabel = typeof e.role === "string" ? e.role.toUpperCase() : "UNKNOWN";
-			manifestLines += `| \`${varName}[${absoluteIndex}]\` | ${escapeCell(roleLabel)} turn trace — ${gistSummary} | 🔒 Immutable Memory Node |\n`;
+			manifestLines += `| \`${varName}[${absoluteIndex}]\` | ${escapeCell(roleLabel)} turn trace — ${gistSummary} | ${liveStatus} |\n`;
 		});
 		if (hidden > 0) {
 			manifestLines += `| … | **+${hidden} earlier entries omitted** — recover with \`budget.recall\` (text/id search) | 📦 deeper archive |\n`;
+		}
+
+		// Dead-variable transparency (session resume Phase 3): objects stripped at
+		// snapshot time (modules re-import free; open handles/connections can't
+		// serialize) are NEVER silently nulled — they surface as reload-needed rows.
+		const deadVars = new Map<string, string>(); // name → reason
+		const snapRep = snapshotReports.get(sessionId);
+		if (snapRep) for (const name of snapRep.skipped) if (name && !name.startsWith("<")) deadVars.set(name, "stripped at snapshot");
+		const restRep = restoreReports.get(sessionId);
+		if (restRep?.strip_list) for (const s of restRep.strip_list) if (s?.name && !String(s.name).startsWith("<")) deadVars.set(String(s.name), String(s.reason ?? "stripped"));
+		let deadShown = 0;
+		for (const [deadName, deadReason] of deadVars) {
+			if (deadShown >= 10) break;
+			manifestLines += `| ⚠ ${escapeCell(deadName)} | dead variable (${escapeCell(deadReason)}) — reload from source data | ⚠ reload needed |\n`;
+			deadShown++;
 		}
 
 		manifestLines += "\n\n### 🎯 EXECUTION ANCHOR & ANTI-LOOP DIRECTIVES\n";
@@ -304,8 +470,10 @@ async function refreshIPythonContextStore(sessionId, ctx) {
 		manifestLines += "3. **Loop Mitigation**: If you catch yourself repeating a command or code edit, STOP. `budget.recall` the earlier attempt and diff what changed — do NOT re-run commands to re-observe results that were archived.\n\n";
 
 		if (client) {
-			if (client.isAlive()) {
-				await syncEntriesToKernel(client, varName, entries, ctx);
+			// Bind to a const so the narrowed type survives into the async closure below.
+			const sidecar: SidecarClient = client;
+			if (sidecar.isAlive()) {
+				await syncEntriesToKernel(sidecar, varName, entries, ctx);
 			} else if (!sidecarBootStarted) {
 				// Lazy background boot so the NEXT call syncs — mirrors
 				// kernel-context-store.ts ensure() params.
@@ -313,10 +481,13 @@ async function refreshIPythonContextStore(sessionId, ctx) {
 				console.info("[context-budget] Kernel sidecar not running — booting in background for offload sync...");
 				const workdir = ctx?.sessionManager?.getCwd?.() || ctx?.cwd || process.cwd();
 				const sessionFile = ctx?.sessionManager?.getSessionFile?.();
-				const outdir = sessionFile ? `${sessionFile}.pyout.d` : `/tmp/pi_offload/${key}-blobs`;
-				client.ensure({ workdir, outdir })
-					.then(() => syncEntriesToKernel(client, varName, entries, ctx))
-					.catch((err) => console.warn(`[context-budget] Background sidecar boot failed: ${String(err)}`));
+				// Blob fallback dir lives under the XDG-resolved OFFLOAD_DIR (legacy
+			// /tmp/pi_offload is migrated there on first offload wave).
+			migrateLegacyOffload();
+			const outdir = sessionFile ? `${sessionFile}.pyout.d` : `${OFFLOAD_DIR}/${key}-blobs`;
+				sidecar.ensure({ workdir, outdir })
+					.then(() => syncEntriesToKernel(sidecar, varName, entries, ctx))
+					.catch((err: unknown) => console.warn(`[context-budget] Background sidecar boot failed: ${String(err)}`));
 			}
 		}
 
@@ -327,7 +498,37 @@ async function refreshIPythonContextStore(sessionId, ctx) {
 	}
 }
 
-export default function contextBudget(pi) {
+export default function contextBudget(pi: PiExtensionApi): void {
+	// ── Kernel-state restore on sidecar boot (session resume Phase 3) ────
+	// Whenever the shared sidecar (re)boots while a session with a snapshot
+	// is active, re-hydrate the namespace — idempotent by construction
+	// (restored values overwrite). Serialized on the client's op queue, so
+	// it never races an in-flight cell. No snapshot (meta.json absent) →
+	// payload-only mode stands and nothing happens.
+	const sharedSidecar = getSharedSidecarClient();
+	sharedSidecar.onBoot(() => {
+		const sid = lastSessionId;
+		if (!sid) return;
+		const dir = snapshotDirForSession(sid);
+		if (!existsSync(path.join(dir, "meta.json"))) return;
+		void (async () => {
+			try {
+				const res = await sharedSidecar.restore({ dir, ledgerFile: ledgerPathForSession(sid) });
+				if (res.ok) {
+					restoreReports.set(sid, res);
+					const notes: string[] = [];
+					if (res.degraded?.length) notes.push(`degraded: ${res.degraded.join("; ")}`);
+					if (res.failed?.length) notes.push(`failed: ${res.failed.map((f) => f.what).join(", ")}`);
+					console.info(`[context-budget] kernel restore: ${res.count ?? 0} vars (epoch ${res.epoch ?? "?"}${res.cwd_restored ? ", cwd restored" : ""})${notes.length ? ` — ${notes.join(" | ")}` : ""}`);
+				} else {
+					console.warn(`[context-budget] kernel restore failed: ${res.error ?? res.status}`);
+				}
+			} catch (err) {
+				console.warn(`[context-budget] kernel restore error: ${err instanceof Error ? err.message : String(err)}`);
+			}
+		})();
+	});
+
 	pi.on("context", async (event, ctx) => {
 		if (!manager) {
 			manager = initializeBudgetManager({
@@ -363,6 +564,49 @@ export default function contextBudget(pi) {
 			manager.setCumulativeOffloadedTokens(0);
 		}
 
+		// ── Session resume (kernel state persistence, Phase 2) ────────────
+		// First sighting of this session in this process with a non-empty
+		// ledger = a resumed session. Size the working window token-first:
+		// keep WHOLE units from the tail (≤ RESUME_MAX_UNITS, ≤ ratio ×
+		// effective capacity — never split at tool-call boundaries) and
+		// re-archive the overflow through the normal offload path. Kernel
+		// re-hydration runs independently at sidecar boot; without a
+		// snapshot this is PAYLOAD-ONLY mode — content continuity rides
+		// entirely on the disk ledger + budget.recall.
+		lastSessionId = sessionId;
+		if (!sessionsSeen.has(sessionId)) {
+			sessionsSeen.add(sessionId);
+			if (archivedSoFar.size > 0 && !resumedSessions.has(sessionId)) {
+				resumedSessions.add(sessionId);
+				const plan = planResumeWindow(workingMessages, {
+					maxUnits: CONFIG.RESUME_MAX_UNITS,
+					tokenBudget: Math.floor(manager.effectiveCapacity * CONFIG.RESUME_WINDOW_RATIO),
+					skipCustomType: MANIFEST_CUSTOM_TYPE,
+				});
+				if (plan.totalUnits > plan.keptUnits) {
+					const overflow = offloadStaleTurns(
+						workingMessages,
+						sessionId,
+						Math.max(0, plan.keptUnits),
+						MANIFEST_CUSTOM_TYPE,
+						Math.max(1, plan.totalUnits), // archive the whole overflow in one pass
+					);
+					if (overflow.archivedIds.size > 0) {
+						for (const id of overflow.archivedIds) archivedSoFar.add(id);
+						workingMessages = workingMessages.filter((m) => !overflow.archivedIds.has(stableMsgId(m) ?? UNTRACKED_MSG));
+					}
+				}
+				const kernelLive = getSharedSidecarClient().isAlive();
+				console.info(
+					`[context-budget] session resume: kept ${plan.keptUnits}/${plan.totalUnits} units (~${plan.keptTokens} tokens)` +
+					`${plan.droppedTokens > 0 ? `, re-archived overflow (~${plan.droppedTokens} tokens)` : ""} — ` +
+					(kernelLive
+						? "kernel live (namespace re-hydrates on boot)"
+						: "PAYLOAD-ONLY mode (kernel dead; budget.recall serves from disk; variables gone until next python run)"),
+				);
+			}
+		}
+
 		// ── State machine sync ────────────────────────────────────────────
 		// transition() lives in syncFromUsage(); without this per-call sync the
 		// manager can never leave NORMAL (evaluatePreRequest alone reads state,
@@ -395,7 +639,7 @@ export default function contextBudget(pi) {
 		);
 
 		let dynamicDeficit = Math.max(0, adjustedTokens - manager.mitigationTargetLine);
-		const newlyArchived = [];
+		const newlyArchived: PiMessage[] = [];
 
 		// ── Mitigation is DEFICIT-driven, not state-driven ─────────────────
 		// The state machine provides hysteresis/logging only. Gating the
@@ -432,7 +676,7 @@ export default function contextBudget(pi) {
 			stubTailChars: cfg.toolTruncation.stubTailChars,
 		});
 				if (tr.truncatedIds.length > 0) {
-					const finalById = new Map();
+					const finalById = new Map<string, string>();
 					for (const r of tr.results) {
 						if (r.truncated) finalById.set(r.id, r.finalContent);
 					}
@@ -474,9 +718,16 @@ export default function contextBudget(pi) {
 
 			// ── Layer 4: kernel offload, in waves until the deficit clears ──
 			if (dynamicDeficit > 0 || evaluation.recommendCompaction) {
-				console.warn(`[budget-manager] Target line not achieved via secondary reductions. Launching Layer 4 core offload...`);
+				// Anti-loop guard (mid #2): min-gap between L4 launches + stall detection for
+				// non-converging waves. Gates ONLY this heavy launch — never the cheap in-memory
+				// L1/L2 trims: skipping stubs would re-expose raw fat results and reintroduce the
+				// documented NORMAL-state oscillation. recommendCompaction launches at zero deficit
+				// bypass it by design (see mitigation-throttle.ts).
+				const l4Verdict: ThrottleVerdict = dynamicDeficit > 0 ? getL4Throttle(sessionId).evaluate(Date.now(), dynamicDeficit) : { allowed: true };
+				if (!l4Verdict.allowed) console.warn(`[context-budget] anti-loop guard: Layer-4 launch suppressed (${l4Verdict.reason}) — deficit ${Math.max(0, dynamicDeficit)} tokens; L1/L2 trims still applied this call`);
+				else console.warn(`[budget-manager] Target line not achieved via secondary reductions. Launching Layer 4 core offload...`);
 
-				for (let wave = 0; wave < CONFIG.MAX_OFFLOAD_WAVES; wave++) {
+				for (let wave = 0; l4Verdict.allowed && wave < CONFIG.MAX_OFFLOAD_WAVES; wave++) {
 					if (dynamicDeficit <= 0 && !(evaluation.recommendCompaction && wave === 0)) break;
 
 					const offload = offloadStaleTurns(
@@ -501,6 +752,11 @@ export default function contextBudget(pi) {
 
 					console.info(`[context-budget] Layer 4 wave ${wave + 1}: archived ${offload.archivedIds.size} turns (~${offload.tokensRemoved} tokens), deficit now ${Math.max(0, dynamicDeficit)}`);
 				}
+
+				if (l4Verdict.allowed && newlyArchived.length > 0) {
+					const enteredCooldown = getL4Throttle(sessionId).recordPass(Date.now(), Math.max(0, dynamicDeficit));
+					if (enteredCooldown) console.warn(`[context-budget] ⚠ anti-loop guard: ${ANTI_LOOP_DEFAULTS.maxStallStreak} consecutive non-converging offload passes — suppressing new Layer-4 launches for ${Math.round(ANTI_LOOP_DEFAULTS.cooldownMs / 1000)}s. Deficit still ~${Math.max(0, dynamicDeficit)} tokens; check recentProtectedIds exemption and ledger dedup.`);
+				}
 			}
 		}
 
@@ -511,6 +767,14 @@ export default function contextBudget(pi) {
 		if (cfg.janitor?.enabled) {
 			void maybeRunJanitor(sessionId, ctx, cfg).catch((err: unknown) =>
 				console.warn(`[janitor] unhandled error: ${err instanceof Error ? err.message : String(err)}`)
+			);
+		}
+
+		// ── Layer 4c (kernel-state snapshot) ─────────────────────────────
+		// Activity-based + rate-limited + fire-and-forget (see maybeSnapshotKernel).
+		if (newlyArchived.length > 0) {
+			void maybeSnapshotKernel(sessionId).catch((err: unknown) =>
+				console.warn(`[context-budget] kernel snapshot unhandled error: ${err instanceof Error ? err.message : String(err)}`)
 			);
 		}
 
@@ -532,8 +796,15 @@ export default function contextBudget(pi) {
 					display: false,
 					content: [{ type: "text", text: manifestHeaderMarkdown }]
 				};
-				// [System Prompt, Manifest, ...Dialogue]
-				workingMessages = [workingMessages[0], manifestVirtualMessage, ...workingMessages.slice(1)];
+				// Role-gated placement (verified against pi core agent-loop.js): emitContext passes
+				// CONVERSATION MESSAGES ONLY — the system prompt lives separately on context.systemPrompt
+				// and never appears in this array, so [0] can be a user message on cold start. Insert after
+				// the last explicit "system" row if one exists; otherwise prepend at [0].
+				let insertAt = 0;
+				for (let k = workingMessages.length - 1; k >= 0; k--) {
+					if ((workingMessages[k] as { role?: string })?.role === "system") { insertAt = k + 1; break; }
+				}
+				workingMessages.splice(insertAt, 0, manifestVirtualMessage);
 			}
 		}
 
@@ -681,22 +952,33 @@ export default function contextBudget(pi) {
 			// actively in use — hold their original turns out of offload victim selection until they age past HOT_TTL_MS (see layer-kernel-offload).
 			markRecalled(sessionId, matches.map((m) => String(m.id)));
 
+			// §recall-copy consumer: matches whose content already has a live in-context copy
+			// (emitted by a recent budget.recall, still within RECALL_COPY_TTL_MS) are NOT
+			// re-emitted — the model gets a pointer to the earlier tool result instead. This
+			// stops repeated recalls from spending budget twice on identical tokens (loop fuel).
+			const { alreadyInContext, needed } = partitionByLiveCopy(matches, getRecallCopies(sessionId));
+
 			// Never truncate an open <thinking> block — emitting a malformed reasoning tag can
 			// break output-schema parsing for MoE/thinking models (e.g. 16k-token turns). This guard
 			// keeps the recall payload well-formed by never slicing inside unclosed thinking blocks.
-			const thinkUnbalanced = (body, limit) => {
+			const thinkUnbalanced = (body: string, limit: number): boolean => {
 				let depth = 0;
 				for (const m of body.matchAll(/<thinking\b[^>]*>|<\/thinking>/gi)) {
-					if (m.index >= limit) break; // stop at the cut boundary
+					const idx = m.index ?? body.length;
+					if (idx >= limit) break; // stop at the cut boundary
 					if (!m[0].startsWith("</")) depth++; else depth--;
 				}
 				return depth > 0; // inside an unclosed thinking block = unsafe to slice
 			};
 
-			const parts = [`Recalled ${matches.length} of ${entries.length} ledger entries${params.query ? ` (query: "${params.query}")` : ""}:`];
+			const parts = [`Recalled ${matches.length} of ${entries.length} ledger entries${params.query ? ` (query: "${params.query}")` : ""}${alreadyInContext.length > 0 ? ` — ${alreadyInContext.length} already in context (pointers only)` : ""}:`];
+			if (alreadyInContext.length > 0) {
+				parts.push(`\nℹ️ Already in context (recalled within the last ${Math.round(RECALL_COPY_TTL_MS / 60_000)} min) — refer to the earlier budget.recall result above instead of re-fetching:`);
+				for (const e of alreadyInContext) parts.push(`- ${e.id} (${e.role})`);
+			}
 			let total = 0;
 			const emittedIds: string[] = []; // entries whose content was actually re-injected → recall-copy registry (§recall-copy)
-			for (const e of matches) {
+			for (const e of needed) {
 				const body = typeof e.content === "string" ? e.content : JSON.stringify(e.content);
 				// Per-entry cap applies only when the body actually exceeds it — never truncate
 				// clean content just because we're still under the total budget.
@@ -707,16 +989,16 @@ export default function contextBudget(pi) {
 					if (!thinkUnbalanced(body, PER_ENTRY_CAP)) {
 						total += PER_ENTRY_CAP;
 						parts.push(`\n### ${e.id} (${e.role})\n${body.slice(0, PER_ENTRY_CAP)} …[truncated — narrow the query, fetch by id, or query the kernel variable for the rest]`);
-						emittedIds.push(e.id); // partial content is present in context either way
+						emittedIds.push(String(e.id)); // partial content is present in context either way
 					} else {
 						total += body.length;
 						parts.push(`\n### ${e.id} (${e.role})\n${body}`);
-						emittedIds.push(e.id);
+						emittedIds.push(String(e.id));
 					}
 				} else if (total + body.length <= TOTAL_CAP) {
 					total += body.length;
 					parts.push(`\n### ${e.id} (${e.role})\n${body}`);
-					emittedIds.push(e.id);
+					emittedIds.push(String(e.id));
 				} else {
 					// Total budget spent — stop emitting further entries.
 					break;

@@ -17,7 +17,7 @@
  * ledger, no pi imports. index.ts maps real memory injections onto
  * MemoryItem and applies the result to the context view.
  */
-import { countTokens } from "./token-counter";
+import { countTokens } from "./token-counter.js";
 
 // ---------------------------------------------------------------------------
 // Item model & priority scoring

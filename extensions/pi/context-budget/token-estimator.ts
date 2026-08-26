@@ -19,7 +19,7 @@
  * anchors its ledger to ctx.getContextUsage() on the response path. This
  * module only projects the CURRENT request before it is sent.
  */
-import { countTokens, detectProvider, ratioForProvider } from "./token-counter";
+import { countTokens, detectProvider, ratioForProvider } from "./token-counter.js";
 
 // ---------------------------------------------------------------------------
 // Bucket thresholds & per-source records
@@ -82,9 +82,10 @@ function tier2Heuristic(sources: EstimatedSource[], modelId: string, bufferMulti
 
 /**
  * Tier 3 — Full per-source re-count. Most thorough available without a
- * bundled tokenizer; replaces bucketed estimates with tight family-ratio
- * counts for every content-bearing source so boundary decisions rest on the
- * best numbers we can produce.
+ * bundled tokenizer; replaces bucketed estimates with tight class-aware
+ * ratio counts (M1 — CJK/multibyte corrections, see token-counter.ts) for
+ * every content-bearing source so boundary decisions rest on the best
+ * numbers we can produce.
  */
 function tier3ExactCount(sources: EstimatedSource[], modelId: string): void {
 	for (const source of sources) {

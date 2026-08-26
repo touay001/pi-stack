@@ -12,6 +12,8 @@ __pycache__/
 # runtime artifacts
 *.bak
 *.bak.*
+*.bak-*
+*.kate-swp
 node_modules/
 
 # exception: the parked footer version is part of the stack's history

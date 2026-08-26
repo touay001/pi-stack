@@ -11,11 +11,13 @@
  *
  *   index.ts  (this file) — policy: tool surface, token discipline
  *             (4k+1.5k head/tail caps, full output to a log file), lazy
- *             per-session lifecycle, venv bootstrap, zombie guards.
+ *             per-session lifecycle, zombie guards. Venv bootstrap + the
+ *             venv location itself are shared with context-budget via
+ *             sidecar-client.ts (one venv, XDG state dir, first-use build).
  *   sidecar.py — mechanism: jupyter_client speaks ZMQ/HMQ to the kernel;
  *             exposed as JSON lines over stdio so this file needs zero npm
  *             dependencies (house rule: only node builtins resolve at
- *             runtime from ~/.pi/agent/extensions/).
+ *             runtime).
  *
  * Lifecycle: the kernel boots lazily on the first tool call and is bound to
  * the session cwd. Cleanup rides on `session_shutdown` (this is the first
@@ -23,16 +25,17 @@
  * without cleanup (even SIGKILL), the sidecar's stdin-EOF orphan guard
  * reaps the kernel.
  *
- * Loaded from ~/.pi/agent/extensions/kernel/ (subdir index.ts discovery).
+ * Loaded as a package entry: root package.json pi.extensions →
+ * extensions/pi/kernel/index.ts.
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { spawn, type ChildProcess } from "node:child_process";
-import { appendFile, mkdir, rm } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { appendFile, mkdir } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { bootstrapVenv, VENV_PY } from "./sidecar-client.js";
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
@@ -44,7 +47,6 @@ const OUT_HEAD = 4000;
 const OUT_TAIL = 1500;
 const READY_TIMEOUT_MS = 60_000;
 const KILL_GRACE_MS = 3_000;
-const BOOTSTRAP_TIMEOUT_MS = 300_000;
 /** Per-cell cap for the full-output log (sidecar caps streams at 2 MB). */
 const MAX_LOG_CHARS = 512 * 1024;
 
@@ -56,10 +58,10 @@ const HERE = (() => {
 		return join(homedir(), ".pi", "agent", "extensions", "kernel");
 	}
 })();
-const VENV_DIR = join(HERE, "venv");
-const VENV_PY = join(VENV_DIR, "bin", "python");
+// Venv location + first-use bootstrap are shared with context-budget:
+// resolveVenvDir()/bootstrapVenv() from sidecar-client.ts (XDG state dir,
+// outside the package so pi's `git clean -fdx` update path can't wipe it).
 const SIDECAR = join(HERE, "sidecar.py");
-const REQS = join(HERE, "requirements.txt");
 
 // ─── Sidecar protocol types ──────────────────────────────────────────────────
 
@@ -168,88 +170,6 @@ function fmtBytes(n: number): string {
 	return `${v.toFixed(v >= 100 ? 0 : 1)} ${units[i]}`;
 }
 
-// ─── Venv bootstrap (first use only) ─────────────────────────────────────────
-
-function runCmd(cmd: string, args: string[], timeoutMs: number): Promise<{ code: number; stderr: string }> {
-	return new Promise((resolve) => {
-		let stderr = "";
-		let settled = false;
-		const done = (code: number) => {
-			if (settled) return;
-			settled = true;
-			clearTimeout(timer);
-			resolve({ code, stderr });
-		};
-		let proc: ChildProcess;
-		try {
-			proc = spawn(cmd, args, { stdio: ["ignore", "ignore", "pipe"] });
-		} catch (err) {
-			resolve({ code: -1, stderr: String(err) });
-			return;
-		}
-		const timer = setTimeout(() => {
-			try {
-				proc.kill("SIGKILL");
-			} catch {
-				/* already gone */
-			}
-			done(-1);
-		}, timeoutMs);
-		proc.stderr?.on("data", (d: Buffer) => {
-			stderr += d.toString();
-			if (stderr.length > 8000) stderr = stderr.slice(-8000);
-		});
-		proc.on("error", (err) => {
-			stderr += err.message;
-			done(-1);
-		});
-		proc.on("close", (code) => done(code ?? -1));
-	});
-}
-
-/**
- * uv with the system interpreter first; if wheels are missing there
- * (e.g. pyzmq on a very fresh CPython), uv with a managed 3.12; finally
- * plain python3 -m venv. Each failed attempt is wiped before the next.
- */
-async function bootstrapVenv(ctx: ExtensionContext): Promise<void> {
-	if (existsSync(VENV_PY)) return;
-	const notify = (m: string) => {
-		try {
-			ctx.ui.notify(m, "info");
-		} catch {
-			/* daemon mode has no dialogs */
-		}
-	};
-	console.error("[kernel] first use: bootstrapping venv at", VENV_DIR);
-	notify("[python tool] First use: creating the kernel venv (~1 min, one-time).");
-
-	const tries: Array<[string, string[], boolean]> = [
-		["uv", ["venv", VENV_DIR], true],
-		["uv", ["venv", "--python", "3.12", VENV_DIR], true],
-		["python3", ["-m", "venv", VENV_DIR], false],
-	];
-	let lastErr = "no attempt ran";
-	for (const [cmd, base, isUv] of tries) {
-		const created = await runCmd(cmd, base, 120_000);
-		if (created.code !== 0) {
-			lastErr = `${cmd} ${base.join(" ")}: ${created.stderr.slice(-400)}`;
-			await rm(VENV_DIR, { recursive: true, force: true });
-			continue;
-		}
-		const installed = isUv
-			? await runCmd("uv", ["pip", "install", "--python", VENV_PY, "-r", REQS], BOOTSTRAP_TIMEOUT_MS)
-			: await runCmd(VENV_PY, ["-m", "pip", "install", "-r", REQS], BOOTSTRAP_TIMEOUT_MS);
-		if (installed.code === 0 && existsSync(VENV_PY)) {
-			notify("[python tool] Kernel venv ready.");
-			return;
-		}
-		lastErr = `install (${cmd}): ${installed.stderr.slice(-600)}`;
-		await rm(VENV_DIR, { recursive: true, force: true });
-	}
-	throw new Error(`venv bootstrap failed — last error: ${lastErr}`);
-}
-
 // ─── Sidecar lifecycle ───────────────────────────────────────────────────────
 
 async function killSidecar(): Promise<void> {
@@ -292,7 +212,15 @@ async function bootSidecar(ctx: ExtensionContext): Promise<SidecarState> {
 	// the model must be told the variables it remembers are gone.
 	announceFreshBoot = hasRunOnce;
 	await killSidecar();
-	await bootstrapVenv(ctx);
+	// Shared first-use bootstrap (sidecar-client.ts): XDG state-dir venv +
+	// requirements install. Notify through the ctx UI when available.
+	await bootstrapVenv((m) => {
+		try {
+			ctx.ui.notify(m, "info");
+		} catch {
+			/* daemon mode has no dialogs */
+		}
+	});
 
 	const workdir = ctx.sessionManager.getCwd() || ctx.cwd;
 	const sessionFile = ctx.sessionManager.getSessionFile();

@@ -106,6 +106,366 @@ def _pi_vars():
 print(_pi_vars())
 """
 
+# ── Kernel-state snapshot / restore (dill + parquet sidecars) ────────────
+#
+# These templates execute INSIDE the target kernel via execute_request, so
+# pandas/dill resolve against whatever is installed in this venv. Design
+# (session-resume requirement, locked 2026-08-25 — see context-budget/todo.md
+# history / ADR):
+#
+#   • Hydration scope is DATA ONLY: user-defined values + DataFrames/Series
+#     + callables. Module objects are SKIPPED (re-import at boot is free and
+#     serializing them pins dead module state).
+#   • DataFrames/Series  → <dir>/vars/NNN_<name>.parquet (atomic temp+rename)
+#   • everything else    → one dill dump at <dir>/state.dill
+#                          (per-key fallback exclusion for unpicklables)
+#   • manifest.json      → vars index (atomic)
+#   • meta.json          → written LAST, atomically: epoch, python/package
+#                          versions (validated on load), kernel cwd, env-var
+#                          diff vs the sidecar baseline, strip-list. A
+#                          snapshot only becomes visible to restore once
+#                          meta.json exists — no silent half-states.
+#   • optional ledgerFile→ append one compact {kind:"kernel_state"} JSONL row
+#                          so budget.recall / living-manifest can surface it.
+#
+# Templates are self-contained (function-wrapped, own imports) and print a
+# single final JSON summary line; user_ns is not polluted beyond the momentary
+# helper name (deleted before return). Placeholders __DIR__ / __LEDGER__ /
+# __EPOCH__ / __ENV_BASELINE__ are replaced with Python literals by
+# _state_code() below.
+
+SNAPSHOT_CODE = """\
+def _pi_ks_snap(_dir=__DIR__, _ledger_file=__LEDGER__, _epoch=__EPOCH__, _env_baseline=__ENV_BASELINE__):
+    import json as _json, os as _os, time as _time, types as _types, platform as _platform
+
+    def _atomic_write(path, data):
+        d = _os.path.dirname(path) or "."
+        if not _os.path.isdir(d): _os.makedirs(d)
+        tmp = "%s.tmp%d" % (path, _time.time_ns())
+        with open(tmp, "wb") as f:
+            f.write(data); f.flush(); _os.fsync(f.fileno())
+        _os.replace(tmp, path)  # atomic: manifest/vars appear fully written
+
+    def _ledger_append(eid, content):
+        if not _ledger_file: return False
+        try:
+            line = _json.dumps({"ts": int(_time.time()), "id": eid,
+                                "kind": "kernel_state", "role": "system",
+                                "epoch": _epoch, "content": content}, default=str) + chr(10)
+            if len(line) > 4500:  # keep recall entries inside their render cap
+                line = _json.dumps({"ts": int(_time.time()), "id": eid,
+                                    "kind": "kernel_state", "role": "system",
+                                    "epoch": _epoch,
+                                    "content": {"dir": _dir, "vars": content.get("vars", [])[:12]}},
+                                   default=str) + chr(10)
+            try:  # dedupe against the ledger tail (cheap heuristic window)
+                size = _os.path.getsize(_ledger_file)
+                with open(_ledger_file, "rb") as f:
+                    if size > 262144: f.seek(-262144, 2)
+                    if ('"%s"' % eid) in f.read().decode("utf-8", "replace"): return False
+            except OSError: pass
+            with open(_ledger_file, "a", encoding="utf-8") as f:
+                f.write(line)
+            return True
+        except Exception:
+            return False
+
+    try:
+        user_ns = get_ipython().user_ns
+        _pd = None
+        try: import pandas as _pd  # optional — parquet path only when present
+        except Exception: pass
+        # IPython injects these into user_ns; they are harness builtins, not
+        # session data — never snapshot (and therefore never resurrect) them.
+        skip_names = {"ip", "get_ipython", "In", "Out", "exit", "quit", "open"}
+
+        pq_meta, previews, skipped = [], {}, []
+        dillable, tnames = {}, {}
+        for name in list(user_ns):
+            if name.startswith("_") or name in skip_names: continue
+            try:
+                v = user_ns[name]
+            except Exception as e:
+                skipped.append({"name": str(name), "reason": str(e)[:120]}); continue
+            if isinstance(v, _types.ModuleType):
+                # Hydration scope is data-only: modules re-import free at boot,
+                # and serializing them would pin stale module state.
+                skipped.append({"name": str(name), "reason": "module (re-import at boot)"})
+                continue
+            tnames[name] = type(v).__qualname__
+            if _pd is not None and isinstance(v, (_pd.DataFrame, _pd.Series)):
+                safe = "".join(c if c.isalnum() or c in "_-" else "_" for c in str(name))
+                relf = "vars/%03d_%s.parquet" % (len(pq_meta), safe)
+                fpath = _os.path.join(_dir, relf)
+                try:
+                    _os.makedirs(_os.path.dirname(fpath), exist_ok=True)  # vars/ on first snapshot
+                    # Temp name keeps the .parquet suffix so pandas can infer the
+                    # engine; atomicity comes from the final os.replace.
+                    tmp = "%s.%d.tmp.parquet" % (fpath, _time.time_ns())
+                    v.to_parquet(tmp); _os.replace(tmp, fpath)  # atomic sidecar
+                    m = {"name": str(name), "type": tnames[name], "kind": "parquet",
+                         "file": relf, "bytes": int(_os.path.getsize(fpath))}
+                    try: m["shape"] = [int(x) for x in getattr(v, "shape", ())]
+                    except Exception: pass
+                    pq_meta.append(m)
+                except Exception as e:
+                    dillable[name] = v  # no pyarrow / unsupported dtype → dill fallback
+                    skipped.append({"name": str(name),
+                                    "reason": "parquet:" + str(e)[:100],
+                                    "fell_back_to": "dill"})
+                else:
+                    try:  # head-rows preview for recall (phase 2)
+                        if isinstance(v, _pd.DataFrame):
+                            prev = _json.dumps(v.head(5).to_dict("records"), default=str)[:600]
+                        else:
+                            prev = _json.dumps({"head": v.head(5).tolist()}, default=str)[:600]
+                        previews[name] = prev
+                    except Exception: pass
+            else:
+                dillable[name] = v
+        if len(previews) > 8:  # keep the manifest lean
+            previews = dict(list(previews.items())[:8])
+
+        _dill = None
+        try:
+            import dill as _dill
+        except Exception:
+            for k in list(dillable):
+                skipped.append({"name": str(k), "reason": "dill not installed"})
+            dillable.clear()
+
+        buf, state_path = b"", _os.path.join(_dir, "state.dill")
+        if dillable:
+            attempt = dict(dillable)
+            while True:
+                try:
+                    buf = _dill.dumps(attempt)
+                    break
+                except Exception as e:
+                    reason = "%s: %s" % (type(e).__name__, str(e)[:120])
+                    if not attempt or len(dillable) - len(attempt) >= 300:
+                        skipped.append({"name": "<%d vars>" % len(attempt), "reason": "dill:" + reason})
+                        buf = b""
+                        break
+                    victim = None
+                    for k in list(attempt):
+                        try: _dill.dumps({k: attempt[k]})
+                        except Exception:
+                            victim = k; break
+                    if victim is None:
+                        skipped.append({"name": "<%d vars>" % len(attempt), "reason": "dill:" + reason})
+                        buf = b""
+                        break
+                    del attempt[victim]
+                    skipped.append({"name": str(victim), "reason": "dill:" + reason})
+            if buf: _atomic_write(state_path, buf)
+
+        vars_meta = list(pq_meta)
+        if buf and 'attempt' in locals():
+            for name in sorted(attempt.keys(), key=lambda k: str(k)):
+                vars_meta.append({"name": str(name), "type": tnames.get(name, "?"),
+                                  "kind": "dill"})
+
+        manifest = {"ts": int(_time.time()), "vars": vars_meta,
+                    "previews": previews, "state_dill_bytes": int(len(buf))}
+        _atomic_write(_os.path.join(_dir, "manifest.json"),
+                      _json.dumps(manifest, default=str).encode("utf-8"))
+
+        # meta.json — validated on restore; written LAST so a snapshot only
+        # becomes visible once it is complete (no silent half-states).
+        try:
+            _packages = {}
+            for _m in ("dill", "pandas", "pyarrow", "numpy"):
+                try:
+                    _mod = __import__(_m)
+                    _packages[_m] = str(getattr(_mod, "__version__", "?"))
+                except Exception: pass
+            _env_diff = {"set": {}, "dropped": []}
+            for _k, _v in _os.environ.items():
+                if _env_baseline.get(_k) != _v:
+                    _env_diff["set"][_k] = str(_v)[:500]
+            for _k in _env_baseline:
+                if _k not in _os.environ:
+                    _env_diff["dropped"].append(str(_k))
+        except Exception:
+            _packages, _env_diff = {}, {"set": {}, "dropped": []}
+        meta = {"epoch": int(_epoch), "ts": int(_time.time()),
+                "py_version": _platform.python_version(),
+                "packages": _packages,
+                "cwd": _os.getcwd(),
+                "env_diff": _env_diff,
+                "strip_list": skipped[:100]}
+        _atomic_write(_os.path.join(_dir, "meta.json"),
+                      _json.dumps(meta, default=str).encode("utf-8"))
+
+        eid = "kernstate-%d" % _time.time_ns()
+        ledged = _ledger_append(eid, {"dir": _dir, "vars": vars_meta[:40],
+                                      "previews": previews})
+        s = {"ok": True, "dir": _dir, "epoch": int(_epoch), "vars": len(vars_meta),
+             "parquet_vars": len(pq_meta), "dill_bytes": int(len(buf)),
+             "skipped": [str(x.get("name")) for x in skipped][:20],
+             "ledgered": ledged}
+        print(_json.dumps(s))
+        return s
+    except Exception as e:
+        err = {"ok": False, "error": "%s: %s" % (type(e).__name__, str(e)[:300])}
+        try: print(_json.dumps(err))
+        except Exception: pass
+        return err
+_pi_ks_snap()
+del _pi_ks_snap
+"""
+
+RESTORE_CODE = """\
+def _pi_ks_restore(_dir=__DIR__, _ledger_file=__LEDGER__):
+    import json as _json, os as _os, time as _time, platform as _platform
+
+    def _finish(s):
+        try: print(_json.dumps(s))
+        except Exception: pass
+        return s
+
+    def _ledger_append(eid, content):
+        if not _ledger_file: return False
+        try:
+            line = _json.dumps({"ts": int(_time.time()), "id": eid,
+                                "kind": "kernel_state", "role": "system",
+                                "content": {**content, "restored_at": int(_time.time())}},
+                               default=str) + chr(10)
+            if len(line) > 4500:
+                line = _json.dumps({"ts": int(_time.time()), "id": eid,
+                                    "kind": "kernel_state", "role": "system",
+                                    "content": {"dir": content.get("dir"),
+                                                "vars": (content.get("vars") or [])[:12],
+                                                "restored_at": int(_time.time())}},
+                                   default=str) + chr(10)
+            try:  # dedupe against the ledger tail
+                size = _os.path.getsize(_ledger_file)
+                with open(_ledger_file, "rb") as f:
+                    if size > 262144: f.seek(-262144, 2)
+                    if ('"%s"' % eid) in f.read().decode("utf-8", "replace"): return False
+            except OSError: pass
+            with open(_ledger_file, "a", encoding="utf-8") as f:
+                f.write(line)
+            return True
+        except Exception:
+            return False
+
+    try:
+        mpath = _os.path.join(_dir, "manifest.json")
+        if not _os.path.exists(mpath):
+            return _finish({"ok": False,
+                            "error": "no snapshot manifest at %s (was a snapshot taken?)" % mpath})
+        with open(mpath, "r", encoding="utf-8") as f:
+            manifest = _json.load(f)
+
+        # meta.json carries epoch/versions/cwd/env/strip-list. Absent → legacy
+        # snapshot: restore what we can, but flag it — never a silent half-state.
+        meta, degraded = {}, []
+        meta_path = _os.path.join(_dir, "meta.json")
+        if _os.path.exists(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    meta = _json.load(f)
+            except Exception as e:
+                degraded.append("meta.json unreadable: %s: %s" % (type(e).__name__, str(e)[:120]))
+                meta = {}
+        else:
+            degraded.append("legacy snapshot: meta.json missing (no epoch/version/cwd validation)")
+
+        # Version validation — mismatches degrade (warn + continue), never abort:
+        # dill payloads of plain data usually survive minor version drift.
+        if meta:
+            want_py = str(meta.get("py_version") or "")
+            if want_py and ".".join(want_py.split(".")[:2]) != ".".join(_platform.python_version().split(".")[:2]):
+                degraded.append("python %s snapshot restored under %s" % (want_py, _platform.python_version()))
+            for pkg, want in (meta.get("packages") or {}).items():
+                try:
+                    _mod = __import__(pkg)
+                    have = str(getattr(_mod, "__version__", "?"))
+                    if str(want).split(".")[0] != have.split(".")[0]:
+                        degraded.append("%s %s snapshot restored under %s" % (pkg, want, have))
+                except Exception:
+                    degraded.append("package %s (snapshot: %s) not importable now" % (pkg, want))
+
+        # Tool-state syncing: kernel cwd + agent-mutated env vars ride in meta.
+        cwd_restored = False
+        want_cwd = meta.get("cwd") if meta else None
+        if want_cwd and _os.path.isdir(str(want_cwd)):
+            try:
+                _os.chdir(str(want_cwd)); cwd_restored = True
+            except Exception as e:
+                degraded.append("chdir(%s) failed: %s" % (want_cwd, str(e)[:100]))
+        env_diff = (meta.get("env_diff") or {}) if meta else {}
+        for k, v in (env_diff.get("set") or {}).items():
+            try: _os.environ[str(k)] = str(v)
+            except Exception: pass
+        for k in env_diff.get("dropped") or []:
+            try: _os.environ.pop(str(k), None)
+            except Exception: pass
+
+        user_ns = get_ipython().user_ns
+        restored, failed = [], []
+
+        spath = _os.path.join(_dir, "state.dill")
+        if _os.path.exists(spath):
+            try:
+                import dill as _dill
+                with open(spath, "rb") as f: state = _dill.load(f)
+                if not isinstance(state, dict): raise ValueError("dump is not a mapping")
+                for k, v in state.items():
+                    ks = str(k)
+                    if ks.startswith("_"): continue  # never resurrect privates
+                    user_ns[ks] = v; restored.append(ks)
+            except Exception as e:
+                failed.append({"what": "state.dill",
+                               "reason": "%s: %s" % (type(e).__name__, str(e)[:200])})
+        for e in manifest.get("vars") or []:
+            if not isinstance(e, dict) or e.get("kind") != "parquet" or not e.get("file"):
+                continue
+            name = str(e["name"])
+            try:
+                import pandas as _pd
+                user_ns[name] = _pd.read_parquet(_os.path.join(_dir, str(e["file"])))
+                restored.append(name)
+            except Exception as ex:
+                failed.append({"what": name,
+                               "reason": "%s: %s" % (type(ex).__name__, str(ex)[:150])})
+
+        eid = "kernstate-restore-%d" % int(manifest.get("ts") or 0)
+        ledged = _ledger_append(eid, {"dir": _dir,
+                                      "vars": [v for v in (manifest.get("vars") or []) if isinstance(v, dict)][:40],
+                                      "previews": manifest.get("previews") or {},
+                                      "restored_count": len(set(restored))})
+        return _finish({"ok": True, "dir": _dir, "count": len(set(restored)),
+                        "restored": sorted(set(restored))[:50],
+                        "failed": failed[:20], "ledgered": ledged,
+                        "epoch": meta.get("epoch"),
+                        "degraded": degraded[:20],
+                        "cwd_restored": cwd_restored,
+                        "strip_list": (meta.get("strip_list") or [])[:50]})
+    except Exception as e:
+        return _finish({"ok": False,
+                        "error": "%s: %s" % (type(e).__name__, str(e)[:300])})
+_pi_ks_restore()
+del _pi_ks_restore
+"""
+
+
+def _embed_state_arg(value):
+    """Python literal for a snapshot/restore template placeholder."""
+    return "None" if value is None else json.dumps(value)
+
+
+def state_code(template: str, dir_path: str | Path, ledger_file: str | None,
+               epoch: int = 1, env_baseline: dict | None = None) -> str:
+    code = template.replace("__DIR__", _embed_state_arg(str(dir_path)))
+    code = code.replace("__LEDGER__", _embed_state_arg(ledger_file))
+    code = code.replace("__EPOCH__", _embed_state_arg(int(epoch)))
+    # Env baseline = the sidecar process environment (inherited from pi) —
+    # the kernel's diff against it is the "agent-mutated env vars" set.
+    return code.replace("__ENV_BASELINE__", _embed_state_arg(env_baseline or {}))
+
 
 def log(msg: str) -> None:
     print(f"[sidecar] {msg}", file=sys.stderr, flush=True)
@@ -424,6 +784,45 @@ class Sidecar:
             "vars_truncated": len(items) > VARS_CAP,
         }
 
+    # ── kernel-state snapshot / restore (phase 1) ────────────────
+
+    def do_snapshot(self, rid: str, req: dict) -> dict:
+        if not self.booted:
+            return {"id": rid, "ok": False, "status": "dead", "error": "sidecar already dead"}
+        d = str(req.get("dir") or (self.outdir / "kernel-state"))
+        # Env baseline = this process's environment (inherited from pi); the
+        # kernel's diff against it is the "agent-mutated env vars" set that
+        # restore re-applies (tool-state syncing).
+        code = state_code(SNAPSHOT_CODE, d, req.get("ledgerFile"),
+                          epoch=int(req.get("epoch") or 1),
+                          env_baseline=dict(os.environ))
+        r = self.run_code(rid, code, float(req.get("timeout", 600.0)))
+        return {"id": rid, **self._parse_state_result(r)}
+
+    def do_restore(self, rid: str, req: dict) -> dict:
+        if not self.booted:
+            return {"id": rid, "ok": False, "status": "dead", "error": "sidecar already dead"}
+        d = str(req.get("dir") or (self.outdir / "kernel-state"))
+        code = state_code(RESTORE_CODE, d, req.get("ledgerFile"))
+        r = self.run_code(rid, code, float(req.get("timeout", 300.0)))
+        return {"id": rid, **self._parse_state_result(r)}
+
+    @staticmethod
+    def _parse_state_result(r: dict) -> dict:
+        """Extract the single JSON summary line printed by a state template."""
+        stdout = r.get("stdout") or ""
+        for line in reversed(stdout.strip().splitlines()):
+            t = line.strip()
+            if not t.startswith("{"):
+                continue
+            try:
+                return {**json.loads(t), "status": r.get("status", "ok")}
+            except ValueError:
+                pass  # not JSON — keep scanning (e.g. a repr line above it)
+        err = stdout.strip() or (r.get("stderr") or "").strip()
+        return {"ok": False, "error": f"no state summary in output: {err[:500]}",
+                "status": r.get("status", "unknown")}
+
     def do_restart(self, rid: str) -> dict:
         log("restarting kernel on request")
         self.final_shutdown()
@@ -518,6 +917,9 @@ def main() -> int:
                                         float(req.get("timeout", 120.0)))
             elif op == "vars":
                 resp = sidecar.do_vars(rid)
+            elif op in ("snapshot", "restore"):
+                handler = sidecar.do_snapshot if op == "snapshot" else sidecar.do_restore
+                resp = handler(rid, req)
             elif op == "restart":
                 resp = sidecar.do_restart(rid)
             else:

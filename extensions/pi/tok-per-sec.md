@@ -4,9 +4,12 @@ One status line, rendered below the input editor (in prime: directly under the
 agents/model summary line):
 
 ```
-134.9 tok/s (avg 59.9)  ⟳1  13k/33k 39.4% ▓▓▓▓░░░░░░  ●
+12.1s 134.9 tok/s (avg 59.9)  ⟳1  13k/33k 39.4% ▓▓▓▓░░░░░░  ●
 ```
 
+- **elapsed** — wall-clock duration of the window the current tok/s was
+  measured over (`8.4s`, or `1m04s` past a minute): the speed figure's
+  denominator, shown inline.
 - **tok/s (avg)** — generation speed, wall-clock between `turn_start` /
   `message_end`; average accumulates across the session (tool-time gaps
   included — average < last is normal, not a bug).

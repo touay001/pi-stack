@@ -10,6 +10,7 @@ import {
     markRecalled,
     markRecallCopy,
     offloadStaleTurns,
+    partitionByLiveCopy,
 } from "../layer-kernel-offload.js";
 
 // Exercises the §recall-hot guard: entries fetched via budget.recall are "hot" — their original turns must not be re-offloaded while in active use. Behavioral contract: hot units survive an offload wave; non-hot stale units still get archived (control).
@@ -144,5 +145,56 @@ describe("recall-copy registry (§recall-copy)", () => {
         markRecallCopy("csNew", ["fresh-entry"], t0 + RECALL_COPY_TTL_MS + 1);
         expect(getRecallCopies("csOld", t0 + RECALL_COPY_TTL_MS + 1).size).toBe(0); // pruned on the later mark
         expect([...getRecallCopies("csNew", t0 + RECALL_COPY_TTL_MS + 1)]).toEqual(["fresh-entry"]); // new entry survives its own sweep
+    });
+});
+
+describe("partitionByLiveCopy (§recall-copy consumer)", () => {
+    it("splits matches into live-copy pointers vs re-emission candidates", () => {
+        const matches = [{ id: "a-1" }, { id: "b-2" }, { id: "c-3" }];
+        const live = new Set(["b-2"]);
+        const { alreadyInContext, needed } = partitionByLiveCopy(matches, live);
+        expect(alreadyInContext.map((m) => m.id)).toEqual(["b-2"]);
+        expect(needed.map((m) => m.id)).toEqual(["a-1", "c-3"]);
+    });
+
+    it("preserves chronological order within both partitions", () => {
+        const matches = [{ id: "x-4" }, { id: "y-1" }, { id: "z-3" }, { id: "w-2" }];
+        const live = new Set(["y-1", "w-2"]);
+        const { alreadyInContext, needed } = partitionByLiveCopy(matches, live);
+        expect(alreadyInContext.map((m) => m.id)).toEqual(["y-1", "w-2"]);
+        expect(needed.map((m) => m.id)).toEqual(["x-4", "z-3"]);
+    });
+
+    it("coerces ids to strings (ledger ids are string-keyed in the registry)", () => {
+        const { alreadyInContext, needed } = partitionByLiveCopy([{ id: 123 }], new Set(["123"]));
+        expect(alreadyInContext).toHaveLength(1);
+        expect(needed).toHaveLength(0);
+    });
+
+    it("returns everything as needed when the registry has no live copies", () => {
+        const matches = [{ id: "a-1" }, { id: "b-2" }];
+        const { alreadyInContext, needed } = partitionByLiveCopy(matches, new Set());
+        expect(alreadyInContext).toHaveLength(0);
+        expect(needed.map((m) => m.id)).toEqual(["a-1", "b-2"]);
+    });
+
+    it("handles empty match lists (no matches path is handled earlier, but the helper stays total)", () => {
+        const { alreadyInContext, needed } = partitionByLiveCopy([], new Set(["a-1"]));
+        expect(alreadyInContext).toEqual([]);
+        expect(needed).toEqual([]);
+    });
+
+    it("composes with the TTL registry end-to-end (expired copies are re-emitted again)", () => {
+        const t0 = 20_000_000;
+        markRecallCopy("csPartition", ["user-p1", "user-p2"], t0);
+        const matches = [{ id: "user-p1" }, { id: "user-p2" }, { id: "user-p3" }];
+        // Within TTL: p1/p2 already in context
+        const fresh = partitionByLiveCopy(matches, getRecallCopies("csPartition", t0 + 1000));
+        expect(fresh.alreadyInContext.map((m) => m.id)).toEqual(["user-p1", "user-p2"]);
+        expect(fresh.needed.map((m) => m.id)).toEqual(["user-p3"]);
+        // Past TTL: everything needs re-emission again
+        const aged = partitionByLiveCopy(matches, getRecallCopies("csPartition", t0 + RECALL_COPY_TTL_MS + 1));
+        expect(aged.alreadyInContext).toHaveLength(0);
+        expect(aged.needed).toHaveLength(3);
     });
 });

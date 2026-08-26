@@ -4,9 +4,10 @@
  * Provides a typed schema, sensible defaults, JSON file loading/saving, and
  * validation — all framework-light so the rest of the layers stay pure.
  *
- * Config location (in order of precedence):
- *   1. ~/.pi/agent/extensions/context-budget/config.json  ← user overrides
- *   2. Built-in defaults                                  ← fallback if missing/broken
+ * Resolution (layered, lowest → highest precedence):
+ *   1. DEFAULT_CONFIG                                    ← built-in base defaults
+ *   2. config.example.json (co-located)                  ← documented recommended values
+ *   3. ~/.config/pi_stack/config.json                    ← user overrides (XDG; legacy path migrated once)
  *
  * Usage:
  *   const cfg = loadConfig();           // reads file + merges defaults
@@ -15,6 +16,7 @@
 
 import * as fs from "fs";
 import * as path from "path";
+import { fileURLToPath } from "node:url";
 
 // ---------------------------------------------------------------------------
 // Schema & Defaults
@@ -92,6 +94,16 @@ export interface ObservabilityConfig {
 	logLayerActivations: boolean;
 }
 
+/** Kernel-state snapshots (session resume Phase 3) — periodic, activity-based background
+ *  snapshots of the IPython namespace so a resumed session can re-hydrate variables,
+ *  DataFrames and callables. Restore happens automatically on the next sidecar boot. */
+export interface KernelSnapshotsConfig {
+	/** Master switch for background kernel-state snapshots */
+	enabled: boolean;
+	/** Minimum gap between activity-based snapshots (they only trigger after archival work anyway) */
+	minGapMinutes: number;
+}
+
 export interface EstimationConfig {
 	/** Safety margin applied to usable budget (0–1). E.g. 0.05 = 95% of window is usable */
 	safetyMarginPct: number;
@@ -119,6 +131,8 @@ export interface ContextBudgetConfig {
 	toolTruncation: ToolTruncationConfig;
 	/** Layer 4b — janitor (LLM digest of offloaded ledger entries) */
 	janitor: JanitorConfig;
+	/** Kernel-state snapshots for session resume (Phase 3) */
+	kernelSnapshots: KernelSnapshotsConfig;
 	/** Logging & observability controls */
 	observability: ObservabilityConfig;
 	/** Token estimation tuning */
@@ -167,6 +181,11 @@ export const DEFAULT_CONFIG: ContextBudgetConfig = {
 		failBackoffMs: 15 * 60_000, // 15 min cooldown after a failed run
 	},
 
+	kernelSnapshots: {
+		enabled: true,      // activity-based + rate-limited; snapshots never block the request path
+		minGapMinutes: 10,
+	},
+
 	observability: {
 		maxLogEntries: 200, // ~2 hours of typical session activity
 		logStateTransitions: true,
@@ -189,11 +208,94 @@ export const DEFAULT_CONFIG: ContextBudgetConfig = {
 // Config file path resolution
 // ---------------------------------------------------------------------------
 
-/** Where user overrides live */
-export function getConfigFilePath(): string | null {
+/** XDG-style base config dir: $XDG_CONFIG_HOME or ~/.config, then /pi_stack */
+function xdgConfigBase(): string | null {
+	const cfgHome = process.env.XDG_CONFIG_HOME;
+	if (cfgHome && cfgHome.trim() !== "") return path.resolve(cfgHome);
 	const home = process.env.HOME || process.env.USERPROFILE;
 	if (!home) return null;
+	return path.join(home, ".config");
+}
+
+/** XDG-style config file path (~/.config/pi_stack/config.json). Null when no base dir. */
+export function getConfigFilePath(): string | null {
+	const base = xdgConfigBase();
+	if (!base) return null;
+	return path.join(base, "pi_stack", "config.json");
+}
+
+/** Legacy home-relative config path (~/.pi/agent/extensions/context-budget/config.json). */
+function legacyConfigFilePath(home: string): string {
 	return path.join(home, ".pi", "agent", "extensions", "context-budget", "config.json");
+}
+
+// ---------------------------------------------------------------------------
+// Example layer + legacy migration
+// ---------------------------------------------------------------------------
+
+/** Co-located config.example.json (documented recommended values) as a partial overlay. */
+const EXAMPLE_CONFIG = loadExampleConfig();
+
+function loadExampleConfig(): Partial<ContextBudgetConfig> {
+	try {
+		const url = new URL("./config.example.json", import.meta.url);
+		return JSON.parse(fs.readFileSync(fileURLToPath(url), "utf8")) as Partial<ContextBudgetConfig>;
+	} catch (err) {
+		console.warn(`[context-budget] ⚠️ Example config not loaded: ${(err as Error).message}`);
+		return {};
+	}
+}
+
+/**
+ * One-time migration of a legacy home-relative config into the XDG location. Mirrors the
+ * offload-dir pattern: skip when nothing exists, never clobber newer data already in place,
+ * warn on read/write failure; once-guarded for idempotency.
+ */
+let _legacyMigrated = false;
+function migrateLegacyConfigFile(): void {
+	if (_legacyMigrated) return;
+	_legacyMigrated = true;
+
+	const home = process.env.HOME || process.env.USERPROFILE;
+	if (!home) return; // no HOME → nothing to migrate (new path is unreachable anyway)
+
+	const legacy = legacyConfigFilePath(home);
+	let st: fs.Stats;
+	try {
+		st = fs.statSync(legacy);
+	} catch (err) {
+		console.warn(`[context-budget] Legacy config migration skipped: ${String(err)}`);
+		return; // no legacy file → nothing to migrate
+	}
+	if (!st.isFile()) return;
+
+	const target = getConfigFilePath();
+	if (!target) return;
+
+	if (fs.existsSync(target)) {
+		console.warn(
+			`[context-budget] ⚠️ Existing config at ${target}; leaving legacy ${legacy} in place ` +
+			`(not clobbering newer data already in place).`,
+		);
+		 return; // don't clobber newer file already in place
+	}
+
+	try {
+		fs.mkdirSync(path.dirname(target), { recursive: true });
+		fs.copyFileSync(legacy, target);
+		console.warn(`[context-budget] Migrated legacy config from ${legacy} to ${target}`);
+	} catch (err) {
+		console.warn(`[context-budget] ⚠️ Failed to migrate legacy config to ${target}: ${(err as Error).message}`);
+		 return;
+	}
+
+	// Best-effort removal of the source now that it's safely copied. Try/catch so a failed
+	// unlink never breaks an otherwise-successful migration (matches offload-dir copy semantics).
+	try {
+		fs.rmSync(legacy, { force: true });
+	} catch (err) {
+		console.warn(`[context-budget] ⚠️ Left legacy config at ${legacy}: ${(err as Error).message}`);
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -205,19 +307,28 @@ export function getConfigFilePath(): string | null {
  * Returns a deep-merged Config object — missing keys fall back to DEFAULT_CONFIG.
  */
 export function loadConfig(): ContextBudgetConfig {
+	// Ensure any legacy home-relative config has been moved into the XDG location before
+	// reading (one-time, idempotent). Harmless when nothing exists.
+	migrateLegacyConfigFile();
+
 	const filePath = getConfigFilePath();
 	if (!filePath) return structuredClone(DEFAULT_CONFIG);
 
+	let user: Partial<ContextBudgetConfig> = {};
 	try {
 		const raw = fs.readFileSync(filePath, "utf8");
-		const user: Partial<ContextBudgetConfig> = JSON.parse(raw);
-		return mergeDefaults(DEFAULT_CONFIG, user);
+		user = JSON.parse(raw) as Partial<ContextBudgetConfig>;
 	} catch (err) {
 		console.warn(
 			`[context-budget] ⚠️ Failed to load config from ${filePath}: ${(err as Error).message}. Using defaults.`,
 		);
-		return structuredClone(DEFAULT_CONFIG);
+		user = {};
 	}
+
+	// Layered merge, lowest → highest precedence:
+	//   DEFAULT_CONFIG (base) < EXAMPLE_CONFIG (documented recommended values)
+	//   < USER config (actual overrides).
+	return mergeDefaults(DEFAULT_CONFIG, { ...EXAMPLE_CONFIG, ...user });
 }
 
 /** Save current effective config back to disk (for /budget --save or CLI tools) */

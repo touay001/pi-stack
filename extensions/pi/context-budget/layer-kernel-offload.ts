@@ -146,12 +146,16 @@ export function offloadStaleTurns(
 
     // ── Emit the ledger for the Python side ───────────────────────────────
     try {
-        // Uses top-level ESM imports: import * as fs from "fs"; import * as pathModule from "path";
-        const dir = "/tmp/pi_offload";
+        // Uses top-level ESM imports: import * as fs from "fs"; import * as pathModule from "path".
+        // OFFLOAD_DIR is XDG-resolved (~/.local/state/pi_stack/offload by default). Legacy
+        // /tmp/pi_offload ledgers/blobs are migrated there once (guarded internally).
+        migrateLegacyOffload();
+        const dir = OFFLOAD_DIR;
         if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
         const key = safeSessionKey(sessionId);
         const file = pathModule.join(dir, `${key}.jsonl`);
         const blobDir = pathModule.join(dir, `${key}-blobs`);
+        const epoch = readEpoch(sessionId); // session-resume Phase 1: stamp every row
         const existingIds = loadLedger(file).ids; // cache-aware (H3-lite/M5): one stat() gates reuse
         const payloadLines: string[] = [];
         for (const b of batch) {
@@ -176,6 +180,7 @@ export function offloadStaleTurns(
                     ts: Date.now(),
                     id,
                     role: m.role,
+                    epoch,
                     content: serializeForLedger(m, blobSink),
                 }));
             }
@@ -270,7 +275,77 @@ function serializeForLedger(m: AgentMessage, onBlob?: (data: string) => string):
 // functions hand out fresh wrappers per call to preserve today's isolation
 // semantics (callers may hold results across calls).
 
-export const OFFLOAD_DIR = "/tmp/pi_offload";
+/**
+ * Resolve the offload directory per XDG spec default (~/.local/state) or
+ * $XDG_STATE_HOME when set. Legacy /tmp/pi_offload ledgers/blobs are moved here
+ * by migrateLegacyOffload() (see below). Exported so tests/tools can locate
+ * ledgers without duplicating path logic.
+ */
+export function resolveOffloadDir(): string {
+    const base = process.env.XDG_STATE_HOME && process.env.XDG_STATE_HOME.trim() !== ""
+        ? process.env.XDG_STATE_HOME
+        : (process.env.HOME || "/") + "/.local/state";
+    return pathModule.join(base, "pi_stack", "offload");
+}
+
+// Back-compat const: resolved once at import so existing callers/tests that read
+// OFFLOAD_DIR as a plain string keep working (fs.mkdirSync(OFFLOAD_DIR), etc.).
+export const OFFLOAD_DIR = resolveOffloadDir();
+
+/** One-time migration of legacy /tmp/pi_offload ledgers/blobs into the new dir. Safe to call repeatedly: copies only missing files and never clobbers newer data already in place. */
+let _legacyMigrated = false;
+export function migrateLegacyOffload(): void {
+    if (_legacyMigrated) return;
+    _legacyMigrated = true;
+    const legacy = "/tmp/pi_offload";
+
+    // Ledger/snapshot files (leaf .jsonl, *.epoch, etc.)
+    let entries: string[];
+    try { entries = fs.readdirSync(legacy); } catch {
+        return; // no legacy dir — nothing to migrate
+    }
+    for (const name of entries) {
+        if (!name.includes(".")) continue; // skip non-file dirs like *-blobs below
+        const from = pathModule.join(legacy, name);
+        let st: fs.Stats;
+        try { st = fs.statSync(from); } catch { continue; }
+        if (!st.isFile()) continue;
+        const to = pathModule.join(OFFLOAD_DIR, name);
+        if (fs.existsSync(to)) continue; // don't clobber newer file already in place
+        try {
+            fs.mkdirSync(pathModule.dirname(to), { recursive: true });
+            fs.copyFileSync(from, to);
+        } catch (err) {
+            console.warn(`[context-budget] Legacy offload migration skipped ${name}: ${String(err)}`);
+        }
+    }
+
+    // Blob dirs (*-blobs): copy any missing leaf blobs.
+    try {
+        for (const name of fs.readdirSync(legacy)) {
+            if (!name.endsWith("-blobs")) continue;
+            const from = pathModule.join(legacy, name);
+            let st: fs.Stats;
+            try { st = fs.statSync(from); } catch { continue; }
+            if (!st.isDirectory()) continue;
+            const to = pathModule.join(OFFLOAD_DIR, name);
+            if (fs.existsSync(to)) continue; // don't clobber newer blobs dir
+            try {
+                fs.mkdirSync(pathModule.dirname(to), { recursive: true });
+                for (const b of fs.readdirSync(from)) {
+                    const bf = pathModule.join(from, b);
+                    let bs: fs.Stats;
+                    try { bs = fs.statSync(bf); } catch { continue; }
+                    if (!bs.isFile()) continue;
+                    if (!fs.existsSync(pathModule.join(to, b))) fs.copyFileSync(bf, pathModule.join(to, b));
+                }
+            } catch (err) {
+                console.warn(`[context-budget] Legacy blob migration skipped ${name}: ${String(err)}`);
+            }
+        }
+    } catch { /* best-effort */ }
+}
+
 
 /** Ledger file for a session (flat JSONL, one line per archived message). Exported so tests/tools can locate it without duplicating path logic. */
 export function ledgerPathForSession(sessionId: string): string {
@@ -438,4 +513,84 @@ export function getRecallCopies(sessionId: string, now: number = Date.now()): Se
         copies.add(key.slice(prefix.length));
     }
     return copies;
+}
+
+/**
+ * §recall-copy consumer primitive: split recall matches into entries that need
+ * re-emission and entries whose content already has a live in-context copy
+ * (emitted by a recent budget.recall, still within RECALL_COPY_TTL_MS).
+ * Re-emitting content that is already visible above would spend budget twice
+ * on identical tokens and feed re-recall loops — live entries get a pointer
+ * back to the earlier tool result instead. Order is preserved within each
+ * returned array (chronological).
+ */
+export function partitionByLiveCopy<T extends { id?: unknown }>(
+    matches: readonly T[],
+    liveCopies: ReadonlySet<string>,
+): { alreadyInContext: T[]; needed: T[] } {
+    const alreadyInContext: T[] = [];
+    const needed: T[] = [];
+    for (const m of matches) {
+        if (liveCopies.has(String(m.id ?? ""))) alreadyInContext.push(m);
+        else needed.push(m);
+    }
+    return { alreadyInContext, needed };
+}
+
+// ── Session epochs (session-resume Phase 1) ──────────────────────────────
+// A session's epoch increments each time a kernel-state snapshot completes.
+// Ledger rows are stamped with the epoch current at WRITE time: rows at or
+// below the latest snapshot epoch are covered by on-disk kernel hydration;
+// rows above it exist only in the JSONL — still fully recallable, because
+// the disk ledger is the source of truth for CONTENT and snapshots are an
+// optimization layered on top (keystone decision, session-resume design).
+
+export interface EpochInfo {
+    epoch: number;
+    bumpedAt: number | null;
+    reason: string | null;
+}
+
+function epochPathForSession(sessionId: string): string {
+    return pathModule.join(OFFLOAD_DIR, `${safeSessionKey(sessionId)}.epoch.json`);
+}
+
+const epochCache = new Map<string, number>();
+
+/** Current epoch for a session (1 before the first snapshot). Never throws. */
+export function readEpoch(sessionId: string): number {
+    const cached = epochCache.get(sessionId);
+    if (cached !== undefined) return cached;
+    let epoch = 1;
+    try {
+        const raw = fs.readFileSync(epochPathForSession(sessionId), "utf8");
+        const parsed = JSON.parse(raw) as { epoch?: unknown };
+        if (typeof parsed?.epoch === "number" && Number.isFinite(parsed.epoch) && parsed.epoch >= 1) {
+            epoch = Math.floor(parsed.epoch);
+        }
+    } catch { /* no epoch file yet — sessions start at epoch 1 */ }
+    epochCache.set(sessionId, epoch);
+    return epoch;
+}
+
+/** Advance the epoch after a SUCCESSFUL snapshot; returns the new epoch. */
+export function bumpEpoch(sessionId: string, reason: string): number {
+    const next = readEpoch(sessionId) + 1;
+    try {
+        if (!fs.existsSync(OFFLOAD_DIR)) fs.mkdirSync(OFFLOAD_DIR, { recursive: true });
+        const info: EpochInfo = { epoch: next, bumpedAt: Date.now(), reason };
+        const file = epochPathForSession(sessionId);
+        const tmp = `${file}.tmp${process.pid}`;
+        fs.writeFileSync(tmp, JSON.stringify(info), "utf8");
+        fs.renameSync(tmp, file); // atomic — readers never see a torn file
+    } catch (err) {
+        console.warn(`[context-budget] epoch bump failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    epochCache.set(sessionId, next);
+    return next;
+}
+
+/** Snapshot directory for a session (atomic temp+rename writes happen inside). */
+export function snapshotDirForSession(sessionId: string): string {
+    return pathModule.join(OFFLOAD_DIR, `${safeSessionKey(sessionId)}-snapshots`);
 }
