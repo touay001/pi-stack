@@ -36,6 +36,7 @@ export enum SourceCategory {
 	USER_MESSAGE = "user_message",
 	TOOL_OUTPUT = "tool_output",
 	ASSISTANT_RESPONSE = "assistant_response",
+	GENERAL_TEXT = "general_text",
 }
 
 export interface ContentSource {
@@ -345,5 +346,8 @@ export function compressOne(
 			return compressToolOutput(text, policy);
 		case SourceCategory.ASSISTANT_RESPONSE:
 			return compressAssistantResponse(text, policy);
+		case SourceCategory.GENERAL_TEXT:
+			// Unclassified prose — no specialized handler; use the generic reducer.
+			return applyGeneralReduction(text, policy);
 	}
 }

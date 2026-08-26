@@ -14,6 +14,7 @@ import {
 } from "./layer-kernel-offload";
 import * as observability from "./observability";
 import { loadConfig } from "./config";
+import { maybeRunJanitor } from "./janitor";
 import { getSharedSidecarClient } from "../kernel/sidecar-client";
 
 import { promises as fsp } from "node:fs";
@@ -121,7 +122,7 @@ function getSourceCategory(m) {
 		case "system":
 			return SourceCategory.SYSTEM_PROMPT;
 		case "user":
-			return SourceCategory.USER_INPUT;
+			return SourceCategory.USER_MESSAGE;
 		case "tool":
 			return SourceCategory.TOOL_OUTPUT;
 		case "assistant":
@@ -275,12 +276,22 @@ async function refreshIPythonContextStore(sessionId, ctx) {
 		const escapeCell = (s: string) => s.replace(/([|`])/g, "\\$1");
 		shown.forEach((e, idx) => {
 			const absoluteIndex = hidden + idx;
+			if (e.kind === "summary") {
+				// Janitor digest row — one compact pointer per batch of archived entries.
+				const n = Array.isArray(e.sourceIds) ? e.sourceIds.length : 0;
+				const gistSource = typeof e.text === "string" ? e.text : JSON.stringify(e);
+				const gistSummary = escapeCell(gistSource.substring(0, 50).replace(/\n/g, " ")) + "...";
+				manifestLines += `| \`${varName}[${absoluteIndex}]\` | 🧾 janitor digest of ${n} archived entries — ${gistSummary} | 🔒 Immutable Memory Node |\n`;
+				return;
+			}
 			// Ledger content may be an object (serialized content blocks) — coerce to string first.
 			const gistSource = typeof e.text === "string" ? e.text
 				: typeof e.content === "string" ? e.content
 				: JSON.stringify(e.content ?? e);
 			const gistSummary = escapeCell(gistSource.substring(0, 50).replace(/\n/g, " ")) + "...";
-			manifestLines += `| \`${varName}[${absoluteIndex}]\` | ${escapeCell(e.role?.toUpperCase() || "UNKNOWN")} turn trace — ${gistSummary} | 🔒 Immutable Memory Node |\n`;
+			// e.role is not guaranteed on the ledger entry shape — guard before use.
+			const roleLabel = typeof e.role === "string" ? e.role.toUpperCase() : "UNKNOWN";
+			manifestLines += `| \`${varName}[${absoluteIndex}]\` | ${escapeCell(roleLabel)} turn trace — ${gistSummary} | 🔒 Immutable Memory Node |\n`;
 		});
 		if (hidden > 0) {
 			manifestLines += `| … | **+${hidden} earlier entries omitted** — recover with \`budget.recall\` (text/id search) | 📦 deeper archive |\n`;
@@ -490,6 +501,16 @@ export default function contextBudget(pi) {
 					console.info(`[context-budget] Layer 4 wave ${wave + 1}: archived ${offload.archivedIds.size} turns (~${offload.tokensRemoved} tokens), deficit now ${Math.max(0, dynamicDeficit)}`);
 				}
 			}
+		}
+
+		// ── Layer 4b (janitor) ─────────────────────────────────────────
+		// Fire-and-forget LLM digest of newly archived ledger entries. Never awaited:
+		// it runs in the background, appends one compact "summary" row per batch to
+		// the JSONL ledger, and surfaces as a 🧾 pointer row on the NEXT manifest refresh.
+		if (cfg.janitor?.enabled) {
+			void maybeRunJanitor(sessionId, ctx, cfg).catch((err: unknown) =>
+				console.warn(`[janitor] unhandled error: ${err instanceof Error ? err.message : String(err)}`)
+			);
 		}
 
 		// ── Living Manifest ────────────────────────────────────────────────

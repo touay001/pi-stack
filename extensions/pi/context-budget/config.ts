@@ -58,6 +58,31 @@ export interface ToolTruncationConfig {
 	stubTailChars: number;
 }
 
+/** Optional dedicated model for janitor digests (falls back to the session's current model). */
+export interface JanitorModelRef {
+	provider: string;
+	id: string;
+}
+
+/** Layer 4b — "janitor": LLM digest of offloaded ledger entries. Runs fire-and-forget in the background so it never blocks an LLM request; digests are appended to the same JSONL ledger and surface as compact pointer rows in the Living Manifest (full text retrievable via budget.recall). */
+export interface JanitorConfig {
+	/** Master switch — off by default until verified end-to-end */
+	enabled: boolean;
+	/** Minimum uncovered archived entries required before one digest run fires */
+batchSize: number;
+	/** Per-entry head-truncation (chars) when assembling the prompt body */
+maxEntryChars: number;
+	/** Hard cap on total assembled entry text (chars) — later entries are dropped with a note */
+maxPromptChars: number;
+	/** Output budget for the digest completion call */
+maxTokens: number;
+	/** Wall-clock guard around complete() — fire-and-forget, but bounded */
+timeoutMs: number;
+	/** Cooldown after a failed run before retrying (avoids hammering a broken provider) */
+failBackoffMs: number;
+	model?: JanitorModelRef;
+}
+
 export interface ObservabilityConfig {
 	/** Max log entries retained in ring buffer */
 	maxLogEntries: number;
@@ -92,6 +117,8 @@ export interface ContextBudgetConfig {
 	memoryPruning: MemoryPruningConfig;
 	/** Tool output truncation settings */
 	toolTruncation: ToolTruncationConfig;
+	/** Layer 4b — janitor (LLM digest of offloaded ledger entries) */
+	janitor: JanitorConfig;
 	/** Logging & observability controls */
 	observability: ObservabilityConfig;
 	/** Token estimation tuning */
@@ -128,6 +155,16 @@ export const DEFAULT_CONFIG: ContextBudgetConfig = {
 		minVictimTokens: 300,
 		stubHeadChars: 800,
 		stubTailChars: 400,
+	},
+
+	janitor: {
+		enabled: false, // opt-in — verify end-to-end before defaulting on
+		batchSize: 12,      // digest every ~12 newly archived entries (one compact row per batch)
+		maxEntryChars: 4000,
+		maxPromptChars: 60000,
+		maxTokens: 2500,
+		timeoutMs: 90_000,
+		failBackoffMs: 15 * 60_000, // 15 min cooldown after a failed run
 	},
 
 	observability: {
