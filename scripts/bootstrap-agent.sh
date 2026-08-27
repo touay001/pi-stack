@@ -1,9 +1,16 @@
 #!/bin/sh
 # bootstrap-agent.sh — one-shot installer for the pi-stack agent layer (INSTALL.md automated).
 #
-# Safe to run from the web, no clone required:
-#   curl -fsSL https://raw.githubusercontent.com/touay001/pi-stack/main/scripts/bootstrap-agent.sh | sh -s --
-#   (fish: curl -fsSL … | sh -s --  works the same — only flags go after `--`)
+# The repo is PRIVATE: every network step needs GitHub credentials.
+#   - downloading this script: gh-authed curl (see INSTALL.md quick start) or a clone
+#   - the script itself: `git ls-remote` (latest-tag resolution) and `pi install`
+#     both go through git, so a credential helper or ssh key must be present.
+#   - ssh alternative for the package source: pi install ssh://git@github.com/touay001/pi-stack@<ref>
+#
+# Safe to run from the web on a credentialed machine:
+#   curl -fsSL -H "Authorization: Bearer $(gh auth token)" \
+#     https://raw.githubusercontent.com/touay001/pi-stack/main/scripts/bootstrap-agent.sh | sh -s --
+#   (fish: the pipe form works unchanged — only flags go after `--`)
 #
 # What it does (idempotent — re-running is always safe):
 #   1. checks dependencies (node/npm, git; python+uv only for the optional venv pre-build)
