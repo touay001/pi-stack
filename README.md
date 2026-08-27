@@ -68,11 +68,13 @@ session data. See `.gitignore`.
 
 ## Install / restore
 
-See **INSTALL.md** for the full bare-metal procedure. Short version on an already-working
-host:
+- Agent layer only (pi CLI + extension package + deps, any machine) → **INSTALL.md**
+- Full bare-metal restore of this box (weights, llama.cpp, llama-swap backend) → **RESTORE.md**
+
+Short version on an already-working host:
 
 ```sh
-./scripts/install.sh             # symlink extensions + SYSTEM.md into live agent dirs
+./scripts/install.sh             # register the extension package + link SYSTEM.md/plasmoid
 ./scripts/install.sh --venv      # + recreate the iKernel venv via uv
 ./scripts/install.sh --configs   # + restore configs/llama-swap/systemd (backs up first)
 ```

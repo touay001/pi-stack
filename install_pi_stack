@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+# install_pi_stack — one-shot installer for the pi-stack agent layer.
+#
+# Automates INSTALL.md: dependency check → pi CLI → source checkout →
+# `pi install` registration → SYSTEM.md/models.json/settings.json wiring →
+# kernel venv pre-build. Idempotent: safe to re-run; existing files are never
+# clobbered without --force-configs, an existing clone is pulled not replaced.
+#
+# The repo is PRIVATE — the fetch needs GitHub credentials, e.g.:
+#   curl -fsSL -H "Authorization: Bearer $(gh auth token)" \
+#     https://raw.githubusercontent.com/touay001/pi-stack/main/install_pi_stack | bash -s -- [options]
+# (git must be credentialed too — it authenticates the clone and `pi install`; see INSTALL.md §1.)
+#   # or from a local checkout:  ./install_pi_stack [options]   (uses that checkout, no re-clone)
+#
+set -euo pipefail
+
+REPO_URL="https://github.com/touay001/pi-stack.git"
+PI_PKG="@earendil-works/pi-coding-agent"          # pin via --pi-version (see VERSIONS.md)
+MIN_NODE_MAJOR=24                                  # pi requires Node 24.x LTS
+
+# --- defaults ---------------------------------------------------------------
+SRC="${XDG_DATA_HOME:-$HOME/.local/share}/pi-stack"   # where the source lives / gets cloned
+PI_VERSION="latest"
+AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"   # sandbox override respected, like pi itself
+INSTALL_DEPS=0 FORCE_CONFIGS=0 SKIP_VENV=0 DRY_RUN=0 SOURCE_EXPLICIT=0
+TAG=""
+
+# --- helpers ----------------------------------------------------------------
+if [ -t 1 ]; then c_red=$'\033[31m'; c_grn=$'\033[32m'; c_ylw=$'\033[33m'; c_rst=$'\033[0m'
+else c_red=""; c_grn=""; c_ylw=""; c_rst=""; fi
+log()  { printf '%s== %s%s\n' "$c_grn" "$*" "$c_rst"; }
+info() { printf '   %s\n' "$*"; }
+warn() { printf '%s[!] %s%s\n' "$c_ylw" "$*" "$c_rst" >&2; }
+die()  { printf '%s[x] %s%s\n' "$c_red" "$*" "$c_rst" >&2; exit 1; }
+
+run() { if [ "$DRY_RUN" = 1 ]; then info "dry-run: $*"; else eval "$@"; fi }
+
+usage() {
+	cat <<EOF
+Usage: install_pi_stack [options]
+  --source DIR      Use an existing checkout instead of cloning (must contain extensions/)
+  --tag TAG         Check out a git tag after clone/pull (pinned installs, see VERSIONS.md)
+  --dir PATH        Source location / clone target (default: ${XDG_DATA_HOME:-\$HOME/.local/share}/pi-stack)
+  --pi-version V    pi CLI version to install (default: latest; pin from VERSIONS.md)
+  --install-deps    Try installing missing system deps via the detected package manager (uses sudo)
+  --force-configs   Overwrite existing SYSTEM.md / models.json even if they differ
+  --skip-venv       Do not pre-build the kernel venv (pi builds it on first use, ~1 min)
+  --dry-run         Print what would run without executing
+  -h | --help       This help
+EOF
+	exit 0; }
+
+while [ $# -gt 0 ]; do case "$1" in
+	--source) SOURCE_EXPLICIT=1; SRC="$2"; shift 2 ;;
+	--tag) TAG="$2"; shift 2 ;;
+	--dir) SRC="$2"; shift 2 ;;
+	--pi-version) PI_VERSION="$2"; shift 2 ;;
+	--install-deps) INSTALL_DEPS=1; shift ;;
+	--force-configs) FORCE_CONFIGS=1; shift ;;
+	--skip-venv) SKIP_VENV=1; shift ;;
+	--dry-run) DRY_RUN=1; shift ;;
+	-h|--help) usage ;;
+	*) die "unknown option: $1 (see --help)" ;;
+esac; done
+
+# --- 0. system deps ----------------------------------------------------------
+log "Checking dependencies"
+missing=""
+if ! command -v node >/dev/null 2>&1; then
+	missing="$missing nodejs>=${MIN_NODE_MAJOR}"
+elif [ "$(node -v | sed 's/^v//' | cut -d. -f1)" -lt "$MIN_NODE_MAJOR" ]; then
+	missing="$missing nodejs>=${MIN_NODE_MAJOR}(have $(node -v))"
+fi
+for tool in npm python3 git; do command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"; done
+
+if [ -n "${missing// /}" ]; then
+	warn "missing:${missing}"
+	# Detect a package manager from os-release (ID + ID_LIKE), print the right commands.
+	pm="" ; pm_pkgs_node=""; 
+	if [ -r /etc/os-release ]; then
+		id=$(grep '^ID=' /etc/os-release | cut -d= -f2 | tr -d '"')
+		like=$(grep '^ID_LIKE=' /etc/os-release | cut -d= -f2- | tr -d '"')
+		case " $id $like " in
+			*" debian "*|*" ubuntu "*) pm="apt" ;;
+			*" rhel "*|*" fedora "*)   pm="dnf" ;;
+			*" arch "*|*" manjaro "*|*" cachyos "*) pm="pacman" ;;
+			*" alpine "*)               pm="apk" ;;
+		esac
+	fi
+	case "$pm" in
+	apt)    info "  sudo apt install nodejs npm python3 git   (Node ${MIN_NODE_MAJOR}+: use NodeSource or nvm)" ;;
+	dnf)    info "  sudo dnf install nodejs npm python3 git" ;;
+	pacman) info "  sudo pacman -S --needed nodejs-lts python git   # or: yay -S nodejs-lts-bin" ;;
+	apk)    info "  sudo apk add nodejs npm python3 py3-venv git" ;;
+	*)      command -v brew >/dev/null && info "  brew install node@24 python3 git" \
+	     || warn "install Node ${MIN_NODE_MAJOR}.x LTS, python3 (with venv) and git manually, then re-run." ;;
+	esac
+	if [ "$INSTALL_DEPS" = 1 ] && [ -n "$pm" ]; then
+		case "$pm" in
+			apt)    run "sudo apt update && sudo apt install -y nodejs npm python3 git" ;;
+			dnf)    run "sudo dnf install -y nodejs npm python3 git" ;;
+			pacman) run "sudo pacman -S --needed --noconfirm nodejs-lts python git" ;;
+			apk)    run "sudo apk add nodejs npm python3 py3-venv git" ;;
+		esac
+	else
+		die "install the missing tools above, then re-run this script."
+	fi
+fi
+command -v uv >/dev/null && info "uv found — kernel venv will use it (faster)" \
+  || info "uv not found — falling back to python3 -m venv for the kernel"
+
+# --- 1. pi CLI ----------------------------------------------------------------
+if command -v pi >/dev/null; then
+	log "pi CLI: $(pi --version 2>/dev/null | head -n1) (already installed)"
+else
+	log "Installing ${PI_PKG}@${PI_VERSION}"
+	if ! run "npm install -g '${PI_PKG}@${PI_VERSION}'"; then
+		warn "global npm install failed — retrying with sudo"
+		run "sudo npm install -g '${PI_PKG}@${PI_VERSION}'" \
+		  || die "could not install the pi CLI (check your npm global prefix, or use nvm)."
+	fi
+fi
+
+# --- 2. source -----------------------------------------------------------------
+log "Source: $SRC"
+CLONE_PLANNED=0
+if [ "$SOURCE_EXPLICIT" = 1 ]; then
+	info "explicit --source — using it as-is: $SRC"
+	[ -z "$TAG" ] || info "--tag is ignored for an explicit source (no ref switching in your checkout)"
+elif cwd_top=$(git rev-parse --show-toplevel 2>/dev/null) && [ -f "${cwd_top}/extensions/pi/kernel/index.ts" ]; then
+	info "already inside a pi-stack checkout — using it instead of cloning: $cwd_top (override with --source)"
+	SRC="$cwd_top"
+	[ -z "$TAG" ] || info "--tag is ignored for an in-place checkout — the repo's current ref wins"
+elif [ ! -d "$SRC/extensions" ] && [ ! -d "$SRC/.git" ]; then
+	if [ -e "$SRC" ]; then die "$SRC exists but is not a pi-stack checkout (remove it or pass --source)"; fi
+	CLONE_PLANNED=1
+	run "mkdir -p \"\$(dirname \"$SRC\")\""
+	if [ -n "$TAG" ]; then run "git clone --branch $TAG '$REPO_URL' '$SRC'"; else run "git clone '$REPO_URL' '$SRC'"; fi
+elif [ -d "$SRC/.git" ]; then
+	info "existing clone — updating (fetch + pull --ff-only)"
+	[ "$DRY_RUN" = 1 ] && { info "dry-run: git fetch/pull planned for $SRC"; } || \
+		run "git -C '$SRC' fetch --tags && git -C '$SRC' pull --ff-only"
+	[ -z "$TAG" ] || run "git -C '$SRC' checkout '$TAG'"
+fi
+
+# --- sanity check ---------------------------------------------------------------
+log "Sanity-checking source tree..."
+if [ "$DRY_RUN" = 1 ] && [ "$CLONE_PLANNED" = 1 ]; then
+	info "dry-run: clone planned for $SRC — skipping tree sanity (it runs at real time)"
+else
+	[ -e "$SRC/extensions/pi/kernel/index.ts" ] || \
+		die "sanity check failed: $SRC does not look like a pi-stack checkout (missing extensions/pi/kernel)"
+fi
+
+# --- 3. register with pi ---------------------------------------------------------
+log "Registering the extension package (pi install)"
+# Warn about foreign/stale package entries — resolve each one against AGENT_DIR
+# (pi stores them relative to it) and compare realpaths with our source.
+foreign=$(AGENT_DIR="$AGENT_DIR" python3 - "$AGENT_DIR/settings.json" "$(realpath -m "$SRC")" <<'PYEOF' 2>/dev/null || true
+import json, os, sys
+from pathlib import Path
+try:
+    cfg = json.load(open(sys.argv[1]))
+except Exception:
+    raise SystemExit(0)
+mine = os.path.realpath(sys.argv[2])
+ad = Path(os.environ["AGENT_DIR"])
+for p in cfg.get("packages", []):
+    q = Path(p)
+    cand = q if q.is_absolute() else ad / q
+    try:
+        if os.path.realpath(str(cand)) != mine:
+            print(p)
+    except Exception:
+        pass
+PYEOF
+)
+if [ -n "$foreign" ]; then
+	warn "existing settings already list other package(s) — pi loads ALL of them:"
+	while IFS= read -r f; do [ -n "$f" ] && printf '     %s\n' "$f" >&2; done <<< "$foreign"
+	info "One source only: remove stale entries (see INSTALL.md §Installation.3) if you see double-loaded extensions in \`pi list\`."
+fi
+run "cd '$SRC' && pi install ."
+
+# --- 4. SYSTEM.md + configs -------------------------------------------------------
+log "Wiring SYSTEM.md and config into $AGENT_DIR"
+run "mkdir -p '$AGENT_DIR'"
+for f in SYSTEM.md models.json; do
+	if [ ! -e "$AGENT_DIR/$f" ]; then
+		run "cp '$SRC/config/pi/$f' '$AGENT_DIR/$f'"; info "copied $f (new)"
+	elif cmp -s "$SRC/config/pi/$f" "$AGENT_DIR/$f"; then
+		info "$f already in place — untouched"
+	elif [ "$FORCE_CONFIGS" = 1 ]; then
+		run "cp '$SRC/config/pi/$f' '$AGENT_DIR/$f'"; info "overwrote $f (--force-configs)"
+	else
+		warn "$f differs from the repo copy and was left alone (use --force-configs to replace)."
+	fi
+done
+# settings.json: merge, never clobber. The one non-negotiable is compaction.enabled=false;
+# user keys (packages entries written by `pi install`, provider/model choices) are preserved.
+if [ ! -e "$AGENT_DIR/settings.json" ]; then
+	run "cp '$SRC/config/pi/settings.json' '$AGENT_DIR/settings.json'"
+	info "copied settings.json (new)"
+else
+	DRY_RUN="$DRY_RUN" python3 - "$AGENT_DIR/settings.json" <<'PYEOF'
+import json, os, sys
+dry = os.environ.get("DRY_RUN") == "1"
+p = sys.argv[1]
+cfg = json.load(open(p))
+changed = []
+comp = cfg.get("compaction") or {}
+if comp.get("enabled", True) is not False:
+    comp["enabled"] = False; cfg["compaction"] = comp; changed.append("compaction.enabled=false")
+msg = f"   settings.json merged: {', '.join(changed) if changed else 'already compliant'} (existing keys preserved)"
+if dry and changed:
+    print("   dry-run: settings.json needs the change above (not applied)")
+elif not dry:
+    json.dump(cfg, open(p, "w"), indent=2); print()
+print(msg)
+PYEOF
+fi
+
+# --- 5. kernel venv pre-build --------------------------------------------------------
+VENV="${XDG_STATE_HOME:-$HOME/.local/state}/pi_stack/venv"
+REQS="$SRC/extensions/pi/kernel/requirements.txt"
+if [ "$SKIP_VENV" = 1 ]; then
+	info "skipping venv pre-build (--skip-venv) — pi will build it on first use (~1 min)"
+elif [ -x "$VENV/bin/python" ] && "$VENV/bin/python" -c 'import zmq' 2>/dev/null; then
+	log "Kernel venv already ready at $VENV"
+else
+	log "Pre-building kernel venv at $VENV (one-time, ~1 min)"
+	if command -v uv >/dev/null; then
+		run "uv venv '$VENV'" || { run "rm -rf '$VENV'"; run "uv venv --python 3.12 '$VENV'"; }
+		run "uv pip install --python '$VENV/bin/python' -r '$REQS'"
+	else
+		run "python3 -m venv '$VENV'"
+		run "'$VENV/bin/pip' install -q --upgrade pip" || run "'$VENV/bin/python' -m ensurepip"
+		run "'$VENV/bin/pip' install -q -r '$REQS'"
+	fi
+fi
+
+# --- done ---------------------------------------------------------------------------
+log "Done. Verify:"
+info "  pi list                      # [TASK STATE] banner + kernel extension registered, no double entries"
+info "  start pi → 'run python: print(1+1)'   # first call may build the venv if you skipped step 5"
+[ "$DRY_RUN" = 0 ] && command -v pi >/dev/null && { info ""; run "pi list | head -n 20"; } || true
