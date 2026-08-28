@@ -59,6 +59,8 @@ PlasmoidItem {
             nvmlSource.disconnectSource(sourceName)
             const rows = (data["stdout"] || "").split("\n")
                 .filter(function (l) { return l.trim().length > 0 })
+            if (rows.length > 0)
+                root.gpuTimedOut = false;
             root.gpus = rows.map(function (row) {
                 // CSV order: name, memTotal(MB), memUsed(MB), util%, tempC
                 const c = row.split(",").map(function (s) { return s.trim() })
@@ -89,6 +91,10 @@ PlasmoidItem {
     property string modelStatus: ""
     property string serviceState: "connecting…"
     property bool busy: false
+    // seconds elapsed in the current load/unload action (shown next to spinner)
+    property int busySecs: 0
+    // set once if no GPU telemetry ever arrives — placeholder then stops spinning
+    property bool gpuTimedOut: false
     // true when /v1/models answered 200 (service up, even with no model)
     property bool serviceUp: false
 
@@ -107,14 +113,14 @@ PlasmoidItem {
                 ? qsTr("Load '%1'? This unloads '%2' first.", "\n").arg(pendingLoadId).arg(loadedModel)
                 : qsTr("Load '%1'?").arg(pendingLoadId);
 
-        return loadedModel !== "" ? loadedModel : qsTr("no model loaded");
+        // main page: status line in bold, the model name sits below it (swapped)
+        return loadedModel !== "" ? serviceState : qsTr("no model loaded");
     }
     readonly property string messageDetail: {
         if (page !== "main")
             return "";
-        return loadedModel !== "" && modelStatus && modelStatus !== "loaded" && modelStatus !== "running"
-            ? modelStatus
-            : serviceState;
+        // gray detail line now carries the model name itself
+        return loadedModel;
     }
 
     // ── data ────────────────────────────────────────────────────────────
@@ -155,16 +161,45 @@ PlasmoidItem {
         xhr.send();
     }
 
+    // tray notification — notify-send ships with kde-cli-tools on Plasma hosts;
+    // degrades silently to status-line-only where it's absent
+    function notify(title, text) {
+        const q = function (s) { return "'" + String(s).replace(/'/g, "'\\''") + "'" };
+        Plasma5Support.SystemService.execute("notify-send " + q(title) + " " + q(text));
+    }
+
+    // m:ss for the busy counter (6:04)
+    function fmtBusy(s) {
+        return qsTr("%1:%2").arg(Math.floor(s / 60)).arg(String(s % 60).padStart(2, "0"));
+    }
+
+    // non-2xx (status 0 = timeout): surface the error in the status line and as a
+    // tray notification; do NOT refresh() — that would immediately overwrite it
+    function actionFailed(actionText, modelId, xhr) {
+        const why = xhr.status ? qsTr("HTTP %1").arg(xhr.status) : qsTr("timed out");
+        serviceState = (actionText + " ") + qsTr("failed (%1)").arg(why);
+        notify(qsTr("llama-swap: action failed"),
+               (modelId ? modelId + " — " : "") + why);
+    }
+
     function unloadModel() {
         busy = true;
         serviceState = qsTr("Unloading…");
+        busySecs = 0;
+        busyTimer.restart();
         const xhr = new XMLHttpRequest();
         xhr.open("GET", baseUrl + "/unload");
         xhr.timeout = 30000;
         xhr.onreadystatechange = function () {
             if (xhr.readyState !== XMLHttpRequest.DONE) return;
             busy = false;
-            refresh();
+            busyTimer.stop();
+            if (xhr.status >= 200 && xhr.status < 300) {
+                notify(qsTr("llama-swap: model unloaded"), loadedModel || "");
+                refresh();
+            } else {
+                actionFailed(qsTr("Unload"), loadedModel, xhr);
+            }
         };
         xhr.send();
     }
@@ -173,6 +208,8 @@ PlasmoidItem {
         if (!modelId) return;
         busy = true;
         serviceState = qsTr("Loading '%1' …").arg(modelId);
+        busySecs = 0;
+        busyTimer.restart();
         const xhr = new XMLHttpRequest();
         xhr.open("POST", baseUrl + "/v1/chat/completions");
         xhr.setRequestHeader("Content-Type", "application/json");
@@ -180,7 +217,13 @@ PlasmoidItem {
         xhr.onreadystatechange = function () {
             if (xhr.readyState !== XMLHttpRequest.DONE) return;
             busy = false;
-            refresh();
+            busyTimer.stop();
+            if (xhr.status >= 200 && xhr.status < 300) {
+                notify(qsTr("llama-swap: model loaded"), modelId);
+                refresh();
+            } else {
+                actionFailed(qsTr("Load of '%1'").arg(modelId), modelId, xhr);
+            }
         };
         xhr.send(JSON.stringify({
             model: modelId,
@@ -205,21 +248,28 @@ PlasmoidItem {
         onTriggered: root.refresh()
     }
 
-    function startService() {
-        serviceState = qsTr("Starting llama-swap service …")
-        svcSource.connectSource("systemctl --user start llama-swap.service")
-        servicePoll.restart()
+    // counts up while a load/unload is in flight (shown as m:ss by the spinner)
+    Timer {
+        id: busyTimer
+        interval: 1000
+        repeat: true
+        onTriggered: root.busySecs++
     }
 
-    function restartService() {
-        serviceState = qsTr("Restarting llama-swap service …")
-        svcSource.connectSource("systemctl --user restart llama-swap.service")
-        servicePoll.restart()
+    // one-shot grace period after opening: if nvidia-smi still hasn't delivered a
+    // single GPU row, the placeholder stops pretending it's working
+    Timer {
+        id: gpuTimeoutTimer
+        interval: 10000
+        running: true
+        onTriggered: { if (root.gpuCount === 0) root.gpuTimedOut = true }
     }
 
-    function stopService() {
-        serviceState = qsTr("Stopping llama-swap service …")
-        svcSource.connectSource("systemctl --user stop llama-swap.service")
+    // shared user-systemd control for both services (llama-swap proxy and the
+    // llama.cpp server) — same executable-DataSource pattern, parameterised by unit
+    function systemctl(action, label, unitName) {
+        serviceState = qsTr("%1 %2 …").arg(label).arg(unitName)
+        svcSource.connectSource("systemctl --user " + action + " " + unitName)
         servicePoll.restart()
     }
 
@@ -300,23 +350,54 @@ PlasmoidItem {
                         icon.name: "media-playback-start"
                         text: qsTr("Start llama-swap service")
                         enabled: !root.serviceUp
-                        onTriggered: root.startService()
+                        onTriggered: root.systemctl("start", qsTr("Starting"), "llama-swap.service")
                     }
                     QQC2.MenuItem {
                         icon.name: "system-reboot"
                         text: qsTr("Restart llama-swap service")
                         enabled: root.serviceUp
-                        onTriggered: root.restartService()
+                        onTriggered: root.systemctl("restart", qsTr("Restarting"), "llama-swap.service")
                     }
                     QQC2.MenuItem {
                         icon.name: "media-playback-stop"
                         text: qsTr("Stop llama-swap service")
                         enabled: root.serviceUp
-                        onTriggered: root.stopService()
+                        onTriggered: root.systemctl("stop", qsTr("Stopping"), "llama-swap.service")
+                    }
+
+                    QQC2.MenuSeparator {}
+
+                    // ── the llama.cpp server itself (unit created in ~/.config/systemd/user) ──
+                    QQC2.MenuItem {
+                        icon.name: "media-playback-start"
+                        text: qsTr("Start llama-cpp service")
+                        onTriggered: root.systemctl("start", qsTr("Starting"), "llama-cpp.service")
+                    }
+                    QQC2.MenuItem {
+                        icon.name: "system-reboot"
+                        text: qsTr("Restart llama-cpp service")
+                        onTriggered: root.systemctl("restart", qsTr("Restarting"), "llama-cpp.service")
+                    }
+                    QQC2.MenuItem {
+                        icon.name: "media-playback-stop"
+                        text: qsTr("Stop llama-cpp service")
+                        onTriggered: root.systemctl("stop", qsTr("Stopping"), "llama-cpp.service")
                     }
                 }
             }
-            Kirigami.Heading { text: "llama-swap"; level: 4 }
+            // title + one-line caption (was a stray label under the model name)
+            ColumnLayout {
+                spacing: 0
+                Layout.alignment: Qt.AlignTop | Qt.AlignLeft
+
+                Kirigami.Heading { text: "llama-swap"; level: 4 }
+                QQC2.Label {
+                    text: qsTr("Load or unload the llama.cpp model server to control GPU memory.")
+                    color: Kirigami.Theme.disabledTextColor
+                    opacity: 0.75
+                    font.pixelSize: Kirigami.Units.gridUnit * 0.65
+                }
+            }
             Item { Layout.fillWidth: true }
             QQC2.BusyIndicator {
                 implicitWidth: Kirigami.Units.iconSizes.smallMedium
@@ -324,11 +405,18 @@ PlasmoidItem {
                 running: root.busy
                 visible: root.busy
             }
+            // elapsed time for the in-flight action (35B loads take minutes)
+            QQC2.Label {
+                text: root.busy ? root.fmtBusy(root.busySecs) : ""
+                visible: root.busy && text !== ""
+                color: Kirigami.Theme.disabledTextColor
+                font.pixelSize: Kirigami.Units.gridUnit * 0.75
+            }
         }
 
-        // ── spacer between icon/title and message ──────────────────────
+        // ── spacer between icon/title and model name (one line trimmed) ──
         Item {
-            implicitHeight: Kirigami.Units.gridUnit * 1.8
+            implicitHeight: Kirigami.Units.gridUnit * 0.8
             Layout.fillWidth: true
         }
 
@@ -354,28 +442,29 @@ PlasmoidItem {
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true
             }
-            QQC2.Label {
-                text: qsTr("Load or unload the llama.cpp model server to control GPU memory.")
-                color: Kirigami.Theme.disabledTextColor
-                opacity: 0.7
-                font.pixelSize: Kirigami.Units.gridUnit * 0.7
-                wrapMode: Text.WordWrap
-                Layout.fillWidth: true
-            }
         }
 
         // ── dynamic GPU telemetry cards ─────────────────────────────────
+        // Hidden on the Load page so the model list never overlaps them
+        // (the popup height is fixed; unclipped cells would spill into it).
         GridView {
-            visible: root.gpus.length > 0
+            visible: root.gpus.length > 0 && root.page !== "loadModel"
             model: root.gpus
             Layout.fillWidth: true
-            Layout.maximumHeight: Kirigami.Units.gridUnit * 4.2
-            Layout.minimumHeight: Kirigami.Units.gridUnit * 1.5
-            clip: false
-            // "width", not "parent.width": cells must tile inside this view
-            cellWidth: Math.min(width / 2 - Kirigami.Units.largeSpacing,
-                                Kirigami.Units.gridUnit * 9)
-            cellHeight: Kirigami.Units.gridUnit * 4
+            // never let the layout squeeze one row below its actual cell height —
+            // that was clipping the cards' bottom edge
+            Layout.minimumHeight: cellHeight + Kirigami.Units.smallSpacing * 2
+            Layout.maximumHeight: Math.max(cellHeight,
+                                           Kirigami.Units.gridUnit * 8.6)
+            clip: true
+            // Two equal cards per row tiling the full widget width; each card's
+            // height follows a fixed aspect of its own width, so both dimensions
+            // scale together as the widget is resized.
+            // extra breathing room between the message area and the cards row
+            Layout.topMargin: Kirigami.Units.smallSpacing * 1.5
+            readonly property real cardAspect: 1.9
+            cellWidth: Math.max(0, (width - Kirigami.Units.smallSpacing) / 2)
+            cellHeight: cellWidth / cardAspect
             highlightMoveDuration: 0
             flickableDirection: Flickable.VerticalFlick
 
@@ -386,8 +475,9 @@ PlasmoidItem {
             delegate: Kirigami.Card {
                 // in a delegate "parent" is the contentItem, not the view —
                 // use the GridView.view attached properties instead
-                width: GridView.view ? GridView.view.cellWidth : Kirigami.Units.gridUnit * 10
-                height: GridView.view ? GridView.view.cellHeight : Kirigami.Units.gridUnit * 3.4
+                width: GridView.view ? GridView.view.cellWidth : Kirigami.Units.gridUnit * 9
+                height: GridView.view ? GridView.view.cellHeight
+                                      : Kirigami.Units.gridUnit * (9 / 1.9)
                 hoverEnabled: false
 
                 ColumnLayout {
@@ -398,17 +488,17 @@ PlasmoidItem {
                     anchors.bottomMargin: Kirigami.Units.smallSpacing / 2
                     spacing: Kirigami.Units.smallSpacing / 3
 
-                    Kirigami.Icon {
-                        // header: GPU icon above the name (thermometer et al.
-                        // don't exist in Breeze; bundled package asset instead)
-                        source: root.gpuIconUrl
-                        implicitWidth: Kirigami.Units.iconSizes.medium // ≈32px
-                        implicitHeight: implicitWidth
-                    }
-
+                    // icon sits inline with the name — no standalone row above it,
+                    // so there's one less line of space before the model/GPU name
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: Kirigami.Units.smallSpacing / 2
+
+                        Kirigami.Icon {
+                            source: root.gpuIconUrl
+                            implicitWidth: Kirigami.Units.gridUnit * 1.5
+                            implicitHeight: implicitWidth
+                        }
                         QQC2.Label {
                             text: modelData.name
                             elide: Text.ElideRight
@@ -420,9 +510,10 @@ PlasmoidItem {
                             text: qsTr("%1%").arg(modelData.utilPct.toFixed(0))
                             font.bold: true
                             font.pixelSize: Kirigami.Units.gridUnit * 0.7
-                            color: modelData.utilPct >= 90 ? "#fbbf24"
-                                    : modelData.utilPct >= 50 ? "#3b82f6"
-                                    : Kirigami.Theme.disabledTextColor
+                            // utilization readout: blue → orange (≥60%) → red (≥80%)
+                            color: modelData.utilPct >= 80 ? "#ef4444"
+                                   : modelData.utilPct >= 60 ? "#f59e0b"
+                                   : "#3b82f6"
                         }
                     }
                     Rectangle {
@@ -434,6 +525,8 @@ PlasmoidItem {
                         Rectangle {
                             height: parent.height; radius: parent.radius
                             width: Math.max(height, parent.width * Math.min(1, modelData.memUsedMb / Math.max(1, modelData.memTotalMb)))
+                            // this line is the temperature indicator — blue cool,
+                            // amber warm, red hot (independent of utilization)
                             color: modelData.tempC < 55 ? "#3b82f6"
                                    : modelData.tempC < 65 ? "#f59e0b"
                                    : "#ef4444"
@@ -458,7 +551,37 @@ PlasmoidItem {
             }
         }
 
-        Item { Layout.fillHeight: visible; visible: gpus.length === 0 }
+        // placeholder while the first nvidia-smi read is still in flight —
+        // spinner until both GPU cards are ready to render
+        Item {
+            Layout.fillWidth: true
+            implicitHeight: Kirigami.Units.gridUnit * 2.5
+            visible: root.gpus.length === 0 && root.page !== "loadModel"
+
+            RowLayout {
+                anchors.centerIn: parent
+                spacing: Kirigami.Units.smallSpacing / 2
+
+                QQC2.BusyIndicator {
+                    implicitWidth: Kirigami.Units.gridUnit * 1.5
+                    implicitHeight: implicitWidth
+                    running: !root.gpuTimedOut
+                    visible: !root.gpuTimedOut
+                }
+                QQC2.Label {
+                    text: root.gpuTimedOut ? qsTr("No GPU telemetry available")
+                                           : qsTr("Reading GPU telemetry…")
+                    color: Kirigami.Theme.disabledTextColor
+                    font.pixelSize: Kirigami.Units.gridUnit * 0.7
+                }
+            }
+        }
+
+        // spacer for the Load page, where the model list takes over this slot
+        Item {
+            Layout.fillHeight: visible
+            visible: root.page === "loadModel"
+        }
 
         // ── model list (Load page only) ─────────────────────────────────
         ListView {

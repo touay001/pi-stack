@@ -1,0 +1,39 @@
+# llama.cpp server — dual-GPU Qwen3.8-27B (mirrors the previously manual launch)
+# Install:  cp ~/.config/systemd/user/llama-cpp.service   (or this file → there)
+#           systemctl --user daemon-reload && systemctl --user enable --now llama-cpp
+[Unit]
+Description=llama.cpp server (Qwen3.8-27B, dual GPU split)
+After=network.target
+
+[Service]
+WorkingDirectory=/home/akram
+Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID
+Environment=CUDA_VISIBLE_DEVICES=0,1
+Environment=CUDA_DISABLE_PERF_BOOST=1
+Environment=CUDA_SCALE_LAUNCH_QUEUES=4
+# llama-server links its build tree's libs — required for the binary to run at all
+Environment=LD_LIBRARY_PATH=/home/akram/.config/llama.cpp-0b1bad1/build/bin
+
+ExecStart=/home/akram/.config/llama.cpp-0b1bad1/build/bin/llama-server \
+    --port 5804 \
+    -m /home/akram/models/Qwen/Qwen3.8-27B-UD-Q4_K_XL.gguf \
+    -c 131072 -n -1 -t 16 \
+    --split-mode layer --main-gpu 1 --no-mmproj \
+    --tensor-split 58,42 \
+    --flash-attn on \
+    --spec-type draft-mtp --spec-draft-n-max 4 --spec-draft-p-min 0.05 \
+    --cache-type-k q8_0 --cache-type-v q8_0 \
+    --batch-size 512 --ubatch-size 512 \
+    --reasoning-budget 10240 \
+    "--reasoning-budget-message" "... reasoning budget exceeded, need to answer.\\n" \
+    '--chat-template-kwargs' '{"reasoning_effort": "medium"}' \
+    --jinja \
+    --temp 0.5 --top-p 0.95 --min-p 0.01 \
+    --repeat-last-n 64 --repeat-penalty 1.15
+
+# no Restart= on purpose: a crash mid-load (OOM, bad quant) should stay down and
+# be visible rather than hot-looping while holding VRAM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
