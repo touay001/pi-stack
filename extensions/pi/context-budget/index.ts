@@ -26,6 +26,7 @@ import {
 import * as observability from "./observability.js";
 import { loadConfig } from "./config.js";
 import { maybeRunJanitor } from "./janitor.js";
+import { maybeRunDeduper, readDupMap } from "./dedup.js";
 import { getSharedSidecarClient, type SidecarClient, type RestoreReport } from "../kernel/sidecar-client.js";
 import { extractManifestGist } from "./manifest-gist.js";
 import { ANTI_LOOP_DEFAULTS, MitigationThrottle, type ThrottleVerdict } from "./mitigation-throttle.js";
@@ -481,6 +482,11 @@ async function refreshIPythonContextStore(sessionId: string, ctx: PiContext): Pr
 		// every refresh); otherwise it is archive-only — still fully recallable from
 		// the disk ledger, and the table must never lie about that.
 		const liveStatus = client?.isAlive() ? "🟢 live in kernel" : "📦 archive-only — recall from disk";
+		// Semantic dedup (Layer 4d): near-duplicate rows collapse to a one-line
+		// pointer at their canonical — N copies of the same tool output were N
+		// full gist rows of attention-scattering noise. Content stays fully
+		// recallable by id (fidelity contract); only the RENDERING collapses.
+		const dups = readDupMap(sessionId);
 		shown.forEach((e, idx) => {
 			const absoluteIndex = hidden + idx;
 			if (e.kind === "summary") {
@@ -490,6 +496,11 @@ async function refreshIPythonContextStore(sessionId: string, ctx: PiContext): Pr
 				// Role-aware extraction — digest rows are prose so they take the plain-text path.
 				const gistSummary = escapeCell(extractManifestGist(gistSource));
 				manifestLines += `| \`${varName}[${absoluteIndex}]\` | 🧾 janitor digest of ${n} archived entries — ${gistSummary} | ${liveStatus} |\n`;
+				return;
+			}
+			const dup = dups[String(e.id)];
+			if (dup) {
+				manifestLines += `| \`${varName}[${absoluteIndex}]\` | ⧉ near-dup of \`${escapeCell(dup.of)}\` (cos ${dup.cos}) — see the canonical row | ${liveStatus} |\n`;
 				return;
 			}
 			// Ledger content may be an object (serialized content blocks) — coerce to string first.
@@ -841,6 +852,18 @@ export default function contextBudget(pi: PiExtensionApi): void {
 			);
 		}
 
+		// ── Layer 4d (dedup) ───────────────────────────────────────────
+		// Fire-and-forget semantic near-dup detection over the ledger via the
+		// local embeddings endpoint (llama-embed.service). Never awaited; no-ops
+		// with a backoff while the endpoint is down. Marks land in the sidecar
+		// vec store — ledger rows stay full-fidelity, the kernel-sync list stays
+		// 1:1 with the ledger (absoluteIndex contract).
+		if (cfg.dedup?.enabled) {
+			void maybeRunDeduper(sessionId, cfg).catch((err: unknown) =>
+				console.warn(`[dedup] unhandled error: ${err instanceof Error ? err.message : String(err)}`)
+			);
+		}
+
 		// ── Layer 4c (kernel-state snapshot) ─────────────────────────────
 		// Activity-based + rate-limited + fire-and-forget (see maybeSnapshotKernel).
 		if (newlyArchived.length > 0) {
@@ -986,6 +1009,7 @@ export default function contextBudget(pi: PiExtensionApi): void {
 			recallCount++; // surfaced in the footer status line
 			const sessionId = ctx?.sessionManager?.getSessionId?.() ?? "";
 			const entries = readLedgerEntries(sessionId);
+			const dups = readDupMap(sessionId); // Layer 4d marks — annotate near-dups, content still returned in full
 
 			if (entries.length === 0) {
 				return { content: [{ type: "text", text: "Offload ledger is empty — nothing has been archived for this session." }] };
@@ -1002,7 +1026,8 @@ export default function contextBudget(pi: PiExtensionApi): void {
 			} else if (params.query) {
 				const q = String(params.query).toLowerCase();
 				const all = entries.filter((e) =>
-					`${e.id} ${e.role} ${JSON.stringify(e.content ?? "")}`.toLowerCase().includes(q),
+					// blockId searchable — "everything from that merge-block" queries
+					`${e.id} ${e.role} ${e.blockId ?? ""} ${JSON.stringify(e.content ?? "")}`.toLowerCase().includes(q),
 				);
 				matches = all.slice(-limit); // most recent matches, kept chronological
 			} else {
@@ -1051,6 +1076,11 @@ export default function contextBudget(pi: PiExtensionApi): void {
 			const emittedIds: string[] = []; // entries whose content was actually re-injected → recall-copy registry (§recall-copy)
 			for (const e of needed) {
 				const body = typeof e.content === "string" ? e.content : JSON.stringify(e.content);
+				// Layer 4d annotation — near-duplicates point at their canonical so the
+				// model knows the same content exists earlier; the body is still emitted
+				// in full (fidelity contract — only rendering collapses, never content).
+				const dup = dups[String(e.id)];
+				const dupNote = dup ? ` — ⧉ near-dup of ${dup.of} (cos ${dup.cos})` : "";
 				// Per-entry cap applies only when the body actually exceeds it — never truncate
 				// clean content just because we're still under the total budget.
 				if (body.length > PER_ENTRY_CAP && total + PER_ENTRY_CAP <= TOTAL_CAP) {
@@ -1059,16 +1089,16 @@ export default function contextBudget(pi: PiExtensionApi): void {
 					// per-entry cap would cut mid-thought, emit the full body instead of truncating.
 					if (!thinkUnbalanced(body, PER_ENTRY_CAP)) {
 						total += PER_ENTRY_CAP;
-						parts.push(`\n### ${e.id} (${e.role})\n${body.slice(0, PER_ENTRY_CAP)} …[truncated — narrow the query, fetch by id, or query the kernel variable for the rest]`);
+						parts.push(`\n### ${e.id} (${e.role})${dupNote}\n${body.slice(0, PER_ENTRY_CAP)} …[truncated — narrow the query, fetch by id, or query the kernel variable for the rest]`);
 						emittedIds.push(String(e.id)); // partial content is present in context either way
 					} else {
 						total += body.length;
-						parts.push(`\n### ${e.id} (${e.role})\n${body}`);
+						parts.push(`\n### ${e.id} (${e.role})${dupNote}\n${body}`);
 						emittedIds.push(String(e.id));
 					}
 				} else if (total + body.length <= TOTAL_CAP) {
 					total += body.length;
-					parts.push(`\n### ${e.id} (${e.role})\n${body}`);
+					parts.push(`\n### ${e.id} (${e.role})${dupNote}\n${body}`);
 					emittedIds.push(String(e.id));
 				} else {
 					// Total budget spent — stop emitting further entries.

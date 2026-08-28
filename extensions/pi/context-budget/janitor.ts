@@ -28,6 +28,7 @@
 import { createHash } from "node:crypto";
 
 import { readLedgerEntries, appendLedgerEntries, ledgerPathForSession } from "./layer-kernel-offload.js";
+import { readDupMap } from "./dedup.js";
 import type { ContextBudgetConfig } from "./config.js";
 
 // ---------------------------------------------------------------------------
@@ -201,7 +202,11 @@ export async function maybeRunJanitor(sessionId: string, ctx: JanitorCtx, cfg: C
 
 		const entries = readLedgerEntries(sessionId);
 		const covered = coveredIds(entries);
-		const candidates = entries.filter((e) => e.kind !== "summary" && !covered.has(String(e.id)));
+		// Layer 4d: semantically marked near-duplicates are skipped — digesting
+		// them would restate the canonical's content and burn prompt chars. The
+		// canonical entry carries the topic for the whole duplicate cluster.
+		const dupIds = new Set(Object.keys(readDupMap(sessionId)));
+		const candidates = entries.filter((e) => e.kind !== "summary" && !covered.has(String(e.id)) && !dupIds.has(String(e.id)));
 		if (candidates.length < Math.max(1, j.batchSize)) return; // not enough new material yet
 
 		const model = resolveModel(ctx, cfg);

@@ -108,6 +108,29 @@ export interface KernelSnapshotsConfig {
 	minGapMinutes: number;
 }
 
+/** Layer 4d — "dedup": semantic near-duplicate detection over the offload ledger via a local
+ *  llama.cpp /v1/embeddings endpoint (systemd/llama-embed.service, CPU-side bge-small).
+ *  Marks near-dup entries in a sidecar vec store (<key>.vec.json) — ledger rows are never
+ *  mutated; the marks shape manifest rendering, recall annotations and janitor candidates. */
+export interface DedupConfig {
+	/** Master switch — degrades with backoff while the endpoint is down */
+	enabled: boolean;
+	/** OpenAI-compatible embeddings endpoint */
+	url: string;
+	/** Model alias sent with the request (llama-server serves one model; field is informational) */
+	model: string;
+	/** Cosine similarity at/below… above which an entry is a near-duplicate of its canonical (0–1) */
+	similarityCap: number;
+	/** Minimum unembedded ledger entries before a pass fires */
+	batchSize: number;
+	/** Per-entry embed-input clip in chars (bge context is 512 tokens) */
+	maxEntryChars: number;
+	/** Wall-clock guard around the embeddings request */
+	timeoutMs: number;
+	/** Cooldown after a failed pass before retrying */
+	failBackoffMs: number;
+}
+
 export interface EstimationConfig {
 	/** Safety margin applied to usable budget (0–1). E.g. 0.05 = 95% of window is usable */
 	safetyMarginPct: number;
@@ -135,6 +158,8 @@ export interface ContextBudgetConfig {
 	toolTruncation: ToolTruncationConfig;
 	/** Layer 4b — janitor (LLM digest of offloaded ledger entries) */
 	janitor: JanitorConfig;
+	/** Layer 4d — dedup (semantic near-duplicate marks over the ledger) */
+	dedup: DedupConfig;
 	/** Kernel-state snapshots for session resume (Phase 3) */
 	kernelSnapshots: KernelSnapshotsConfig;
 	/** Logging & observability controls */
@@ -185,6 +210,17 @@ export const DEFAULT_CONFIG: ContextBudgetConfig = {
 		maxTokens: 2500,
 		timeoutMs: 90_000,
 		failBackoffMs: 15 * 60_000, // 15 min cooldown after a failed run
+	},
+
+	dedup: {
+		enabled: true, // wired day-one; no-ops with backoff while the endpoint is down
+		url: "http://127.0.0.1:8082/v1/embeddings",
+		model: "bge-small-en-v1.5",
+		similarityCap: 0.90,
+		batchSize: 4,
+		maxEntryChars: 2000,
+		timeoutMs: 30_000,
+		failBackoffMs: 15 * 60_000,
 	},
 
 	kernelSnapshots: {
@@ -397,6 +433,22 @@ function mergeDefaults(defaults: ContextBudgetConfig, overrides: Partial<Context
 	if (!Number.isFinite(merged.compression.pinFirstUnits) || merged.compression.pinFirstUnits < 0) {
 		console.warn("[context-budget] ⚠️ pinFirstUnits must be ≥ 0 — resetting to default.");
 		merged.compression.pinFirstUnits = DEFAULT_CONFIG.compression.pinFirstUnits;
+	}
+	if (
+		!Number.isFinite(merged.dedup.similarityCap) ||
+		merged.dedup.similarityCap <= 0 ||
+		merged.dedup.similarityCap > 1
+	) {
+		console.warn("[context-budget] ⚠️ dedup.similarityCap must be in (0, 1] — resetting to default.");
+		merged.dedup.similarityCap = DEFAULT_CONFIG.dedup.similarityCap;
+	}
+	if (!Number.isFinite(merged.dedup.batchSize) || merged.dedup.batchSize < 1) {
+		console.warn("[context-budget] ⚠️ dedup.batchSize must be ≥ 1 — resetting to default.");
+		merged.dedup.batchSize = DEFAULT_CONFIG.dedup.batchSize;
+	}
+	if (typeof merged.dedup.url !== "string" || !/^https?:\/\//.test(merged.dedup.url)) {
+		console.warn("[context-budget] ⚠️ dedup.url must be an http(s) URL — resetting to default.");
+		merged.dedup.url = DEFAULT_CONFIG.dedup.url;
 	}
 
 	return merged;
