@@ -94,6 +94,39 @@ uv venv "$V" --python python3 && uv pip install -r <dir>/extensions/pi/kernel/re
 # or `set -gx XDG_STATE_HOME <dir>` first (also needed for any XDG-override run).
 ```
 
+## Layout after install — what landed where
+
+```text
+~/.npm-global/bin/pi            the pi CLI — whatever `npm prefix -g` says on your box;
+                                that bin/ dir must be on your PATH (installer verifies,
+                                prints the one-line fix if not)
+
+~/.local/share/pi-stack/        the clone = extension package source (XDG data home).
+└── extensions/pi/…             pi loads it LIVE from here at every session start — the
+                                "packages" path in settings.json is the only registration;
+                                the clone is load-bearing (delete it → extensions gone)
+
+~/.pi/                          pi's root — nothing touched inside except agent/
+└── agent/                      PI_CODING_AGENT_DIR — the ONLY place wired (3 files)
+    ├── settings.json           [stack] "packages": ["../../.local/share/pi-stack"] +
+    │                           compaction.enabled=false merged in; your keys preserved
+    ├── SYSTEM.md               [stack] COPIED from the clone's config/pi/ — not a
+    │                           symlink, so repo edits arrive only on re-wire (script
+    │                           warns on drift, --force-configs replaces)
+    ├── models.json             [stack] copied once if missing, then left alone
+    └── (everything else)       auth.json · models-store.json · sessions/ · skills/ ·
+                                AGENTS.md … = pi's own / yours — never read or written
+
+~/.local/state/pi_stack/        XDG state home — OUTSIDE the package tree on purpose:
+├── venv/                       a git-package update (git clean -fdx) can't wipe it.
+│                               iKernel venv (jupyter_client, ipykernel, dill, …)
+└── offload/                    deterministic-compaction archive — what `recall` faults in
+```
+
+Dev box (`./scripts/install.sh`) differs in exactly two ways: it registers the working
+tree (`~/Projects/pi-stack`) instead of a clone, and SYSTEM.md is a symlink that
+live-tracks the repo. Never register both in one agent — every extension loads twice.
+
 ## Verify — in order, stop at first failure
 1. `pi list` — all entries from ONE source; no duplicates.
 2. Smoke test through your configured provider (config default is local llama-swap on :8080 — if you don't run that backend, point settings at a cloud provider or pass `--provider/--model`; installing the backend = RESTORE.md):

@@ -119,6 +119,23 @@ else
 		run "sudo npm install -g '${PI_PKG}@${PI_VERSION}'" \
 		  || die "could not install the pi CLI (check your npm global prefix, or use nvm)."
 	fi
+	# npm may have installed into a prefix whose bin/ is NOT on PATH (custom
+	# prefix, nvm switch, ...) — without this the script dies at `pi install`
+	# with exit 127 and silently skips configs + venv. Resolve the real binary
+	# and put it on OUR path for the rest of the run; hint the user how to fix
+	# their shell permanently (we never touch rc files ourselves).
+	if [ "$DRY_RUN" = 0 ] && ! command -v pi >/dev/null; then
+		npm_bin="$(npm prefix -g 2>/dev/null)/bin"
+		if [ -x "$npm_bin/pi" ]; then
+			export PATH="$npm_bin:$PATH"
+			warn "pi installed at $npm_bin/pi, which is not on your PATH — added it for this script only."
+			info "to call pi yourself, add that directory to your shell (once):"
+			info "  fish:     fish_add_path -U $npm_bin"
+			info "  bash/zsh: export PATH=\"$npm_bin:\$PATH\"   # in ~/.bashrc / ~/.zshrc"
+		else
+			die "pi CLI not found even after install (PATH and $npm_bin) — check your npm global prefix."
+		fi
+	fi
 fi
 
 # --- 2. source -----------------------------------------------------------------
