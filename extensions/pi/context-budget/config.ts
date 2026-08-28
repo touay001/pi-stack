@@ -36,10 +36,14 @@ export interface BudgetThresholds {
 export interface CompressionConfig {
 	/** Number of recent messages never compressed or offloaded */
 	keepRecentMessages: number;
-	/** How many stale turns to archive per CRITICAL wave */
+	/** How many stale blocks (units, when offloadMinBlockTokens ≤ 1) to archive per CRITICAL wave */
 	offloadBatchSize: number;
 	/** Minimum chars saved before compression is considered worth logging */
 	minCompressionCharThreshold: number;
+	/** Merge-block alignment: adjacent stale units coalesce into contiguous chronological blocks of at least this many estimated tokens before archival. 0/1 = disabled (every unit archives alone, the historical behavior). Sub-threshold runs park until they grow. */
+	offloadMinBlockTokens: number;
+	/** First-units auto-pin: the first N conversation units (the task anchor) are never offloaded and never stubbed. 0 = disabled. */
+	pinFirstUnits: number;
 }
 
 export interface MemoryPruningConfig {
@@ -157,6 +161,8 @@ export const DEFAULT_CONFIG: ContextBudgetConfig = {
 		keepRecentMessages: 8,
 		offloadBatchSize: 6,
 		minCompressionCharThreshold: 200, // only log if we saved meaningful text
+		offloadMinBlockTokens: 256, // merge-block alignment — no dust archival, strict chronological runs
+		pinFirstUnits: 1, // the original task definition survives every pressure wave
 	},
 
 	memoryPruning: {
@@ -383,6 +389,14 @@ function mergeDefaults(defaults: ContextBudgetConfig, overrides: Partial<Context
 			DEFAULT_CONFIG.thresholds.mitigationTarget,
 			merged.thresholds.warning - 0.1,
 		);
+	}
+	if (!Number.isFinite(merged.compression.offloadMinBlockTokens) || merged.compression.offloadMinBlockTokens < 0) {
+		console.warn("[context-budget] ⚠️ offloadMinBlockTokens must be ≥ 0 — resetting to default.");
+		merged.compression.offloadMinBlockTokens = DEFAULT_CONFIG.compression.offloadMinBlockTokens;
+	}
+	if (!Number.isFinite(merged.compression.pinFirstUnits) || merged.compression.pinFirstUnits < 0) {
+		console.warn("[context-budget] ⚠️ pinFirstUnits must be ≥ 0 — resetting to default.");
+		merged.compression.pinFirstUnits = DEFAULT_CONFIG.compression.pinFirstUnits;
 	}
 
 	return merged;

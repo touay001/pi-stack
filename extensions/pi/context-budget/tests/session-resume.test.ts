@@ -102,6 +102,46 @@ describe("planResumeWindow — token-first tail window, whole units only", () =>
 	});
 });
 
+describe("planResumeWindow — first-units pin arithmetic", () => {
+	it("pinned head units count as kept even when the tail walk would drop them", () => {
+		const msgs = [
+			...unit(1, "user", 100), ...unit(2, "user", 100), ...unit(3, "user", 100),
+			...unit(4, "user", 100), ...unit(5, "user", 100),
+		];
+		const plan = planResumeWindow(msgs, { maxUnits: 1, tokenBudget: 1_000_000, pinFirstUnits: 2 });
+		// tail keeps u4; u3,u2 dropped; u1,u0 pinned-kept
+		expect(plan.keptUnits).toBe(3);
+		expect(plan.droppedTokens).toBe(50); // exactly the two middle units (200 chars ÷ 4 each)
+	});
+
+	it("without the pin the same input keeps only the tail (back-compat)", () => {
+		const msgs = [
+			...unit(1, "user", 100), ...unit(2, "user", 100), ...unit(3, "user", 100),
+			...unit(4, "user", 100), ...unit(5, "user", 100),
+		];
+		const plan = planResumeWindow(msgs, { maxUnits: 1, tokenBudget: 1_000_000 });
+		expect(plan.keptUnits).toBe(1);
+	});
+
+	it("the token budget never vetoes a pinned unit", () => {
+		const msgs = [...unit(1, "assistant", 4000), ...unit(5, "user", 400)];
+		const plan = planResumeWindow(msgs, { maxUnits: 1, tokenBudget: 10, pinFirstUnits: 1 });
+		expect(plan.keptUnits).toBe(2); // newest + pinned head, despite the 10-token budget
+		expect(plan.droppedTokens).toBe(0);
+	});
+
+	it("pins overlapping an already-kept tail never double-count", () => {
+		const msgs = [...unit(1, "user", 100), ...unit(2, "user", 100)];
+		const plan = planResumeWindow(msgs, { maxUnits: 10, tokenBudget: 1_000_000, pinFirstUnits: 2 });
+		expect(plan.keptUnits).toBe(2); // == totalUnits, not 4
+	});
+
+	it("pin larger than the unit count clamps to totalUnits", () => {
+		const plan = planResumeWindow([...unit(1, "user", 100)], { maxUnits: 1, tokenBudget: 10, pinFirstUnits: 5 });
+		expect(plan.keptUnits).toBe(1);
+	});
+});
+
 describe("shouldSnapshot — activity-based rate gate", () => {
 	it("fires immediately when no snapshot has ever run", () => {
 		expect(shouldSnapshot(1000, undefined, 60_000)).toBe(true);

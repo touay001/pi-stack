@@ -16,7 +16,11 @@
 export interface OffloadResult {
     archivedIds: Set<string>;
     tokensRemoved: number;
+    /** Merge-blocks archived this call (distinct blockId values among emitted rows). */
+    blocks: number;
 }
+
+type Unit = { startIdx: number; endIdx: number; size: number; ids: string[] };
 
 type AgentMessage = any;
 
@@ -68,7 +72,9 @@ export function safeSessionKey(sessionId: string): string {
     return `${sanitized.slice(0, 21)}_${hash}`; // ≤ 30 chars
 }
 
-/** How many stale UNITS to pull out per CRITICAL pressure wave */
+/** How many stale BLOCKS to pull out per CRITICAL pressure wave (with merge-blocks
+ *  enabled; with minBlockTokens=0 a block degenerates to one unit and this counts
+ *  units again). */
 const OFFLOAD_BATCH = 6;
 
 /**
@@ -86,9 +92,28 @@ const OFFLOAD_BATCH = 6;
  * arguments — NOT user/assistant prose — so units are what actually moves
  * the needle; prose-only offload cleared ~40 tokens against a 22k deficit.
  *
- * The manifest is written atomically to /tmp/pi_offload/<sessionId>.jsonl.
- * The Python harness / kernel sync loads entries into kernel-resident
- * variables so they remain queryable without re-prompting the model.
+ * ── Merge-block alignment (minBlockTokens > 0) ──────────────────────────
+ * Adjacent stale units are coalesced, in strict chronological/conversation
+ * order, into BLOCKS of at least minBlockTokens estimated tokens — a PURE
+ * merge: blocks never split a unit (tool-call invariant) and never reorder
+ * (no largest-first picking). batchSize then counts BLOCKS per wave. Runs
+ * that end below the threshold (the tail of the stale region, or a run cut
+ * short by a recall-hot unit we cannot archive across) PARK: they wait for a
+ * later wave rather than archiving dust — a parked wave returns 0 blocks and
+ * the caller's wave loop breaks cleanly on it. minBlockTokens ≤ 1 disables
+ * alignment (every unit is its own block, the historical behavior).
+ *
+ * ── First-units pin (pinFirstUnits > 0) ─────────────────────────────────
+ * Waves go oldest-first, so without a pin the ORIGINAL TASK DEFINITION is
+ * always the first casualty of pressure — a salience inversion (the model
+ * ends up budget.recall-ing its own mission statement). The first N units
+ * are exempt from victim selection, statelessly (identified positionally on
+ * every call — no persisted pin file to drift).
+ *
+ * The manifest is written atomically to the XDG-resolved offload ledger
+ * (<key>.jsonl). The Python harness / kernel sync loads entries into
+ * kernel-resident variables so they remain queryable without re-prompting
+ * the model; each row carries the blockId of its merge-block.
  */
 export function offloadStaleTurns(
     messages: AgentMessage[],
@@ -96,6 +121,8 @@ export function offloadStaleTurns(
     keepRecent: number = 8,
     manifestCustomType: string | null = null,
     batchSize: number = OFFLOAD_BATCH,
+    minBlockTokens: number = 0,
+    pinFirstUnits: number = 0,
 ): OffloadResult {
     const candidates: Array<{ startIdx:number; endIdx:number; size:number; ids:string[] }> = [];
 
@@ -130,19 +157,61 @@ export function offloadStaleTurns(
         i = j - 1; // next loop iteration continues after this unit
     }
 
-    // ── Protect the recent window (in UNITS, not messages) ────────────────
-    const stale = candidates.slice(0, Math.max(0, candidates.length - keepRecent));
+    // ── First-units pin: the task anchor is never a victim ───────────────
+    const pinnedCount = Math.max(0, Math.min(pinFirstUnits, candidates.length));
 
-    // Compaction-aware recall (§recall-hot): turns whose content was just re-fetched via budget.recall are "hot" until they age out of the recent window (HOT_TTL_MS). Re-archiving them immediately would thrash — retrieve → truncate → retrieve again. They stay out of victim selection; everything else is oldest-first, as before.
+    // ── Protect the recent window (in UNITS, not messages) ────────────────
+    const staleEnd = Math.max(pinnedCount, candidates.length - keepRecent);
+    const stale: Array<{ unit: Unit; candIdx: number }> = [];
+    for (let ci = pinnedCount; ci < staleEnd; ci++) stale.push({ unit: candidates[ci], candIdx: ci });
+
+    // Compaction-aware recall (§recall-hot): turns whose content was just re-fetched via budget.recall are "hot" until they age out of the recent window (HOT_TTL_MS). Re-archiving them immediately would thrash — retrieve → truncate → retrieve again. They stay out of victim selection; everything else stays chronological.
     const hotIds = getHotRecalledIds(sessionId);
-    const isHotUnit = (u: { startIdx:number; endIdx:number; size:number; ids:string[] }) => u.ids.some((id) => hotIds.has(id));
-    const batch = stale.filter((u) => !isHotUnit(u)).slice(0, batchSize);
-    if (stale.length > 0 && hotIds.size > 0 && batch.length < Math.min(stale.length, batchSize)) {
-        console.info(`[context-budget] offload wave: recall-hot protection held ${Math.min(stale.length, batchSize) - batch.length} unit(s)`);
+    const eligible = stale.filter((e) => !e.unit.ids.some((id) => hotIds.has(id)));
+    if (stale.length > 0 && hotIds.size > 0 && eligible.length < stale.length) {
+        console.info(`[context-budget] offload wave: recall-hot protection held ${stale.length - eligible.length} unit(s)`);
     }
+
+    // ── Merge-block alignment: contiguous chronological runs ≥ minBlockTokens ──
+    // Runs break where adjacency in the CONVERSATION breaks — a recall-hot
+    // unit (or the pin/recent boundaries) splits runs because archiving
+    // across its protection is not allowed. Sub-threshold runs park.
+    const fullBlocks: Unit[][] = [];
+    let parkedRuns = 0;
+    let run: Unit[] = [];
+    let runTokens = 0;
+    let prevCandIdx = -2; // adjacency marker (candidate indexes are contiguous ints)
+    const flush = () => {
+        if (run.length === 0) return;
+        if (runTokens >= minBlockTokens) fullBlocks.push(run);
+        else parkedRuns++;
+        run = []; runTokens = 0;
+    };
+    for (const e of eligible) {
+        // A run closes when it REACHED the threshold (greedy minimal blocks —
+        // the next stale unit starts a fresh run) or when conversation
+        // adjacency breaks (pin boundary / recall-hot gap — archiving across
+        // a protected unit is not allowed).
+        if (run.length > 0 && (runTokens >= minBlockTokens || e.candIdx !== prevCandIdx + 1)) flush();
+        run.push(e.unit);
+        runTokens += e.unit.size;
+        prevCandIdx = e.candIdx;
+    }
+    flush();
+    if (parkedRuns > 0) {
+        console.info(`[context-budget] offload wave: ${parkedRuns} stale run(s) below minBlockTokens=${minBlockTokens} — parking (no dust archival; retried as runs grow)`);
+    }
+
+    const batchBlocks = fullBlocks.slice(0, Math.max(1, batchSize));
 
     const archivedIds = new Set<string>();
     let totalTokens = 0;
+
+    // Deterministic block id from member unit ids — identifies the merge-block
+    // across ledger rows (manifest/recall/grouping); a run that later grows
+    // re-merges into a NEW block id, which is correct: ids track archival batches.
+    const blockIdFor = (units: Unit[]): string =>
+        `blk-${createHash("sha1").update(units.map((u) => u.ids.join("|")).join("||")).digest("hex").slice(0, 12)}`;
 
     // ── Emit the ledger for the Python side ───────────────────────────────
     try {
@@ -158,7 +227,9 @@ export function offloadStaleTurns(
         const epoch = readEpoch(sessionId); // session-resume Phase 1: stamp every row
         const existingIds = loadLedger(file).ids; // cache-aware (H3-lite/M5): one stat() gates reuse
         const payloadLines: string[] = [];
-        for (const b of batch) {
+        for (const block of batchBlocks) {
+            const blockId = blockIdFor(block);
+            for (const b of block) {
             for (let k = b.startIdx; k < b.endIdx; k++) {
                 const m = messages[k];
                 const id = stableMsgId(m)!; // units are pre-checked trackable
@@ -181,8 +252,10 @@ export function offloadStaleTurns(
                     id,
                     role: m.role,
                     epoch,
+                    blockId,
                     content: serializeForLedger(m, blobSink),
                 }));
+            }
             }
         }
         appendLedgerEntries(file, payloadLines);
@@ -197,6 +270,7 @@ export function offloadStaleTurns(
     return {
         archivedIds,
         tokensRemoved: totalTokens,
+        blocks: batchBlocks.length,
     };
 }
 

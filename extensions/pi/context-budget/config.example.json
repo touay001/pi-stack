@@ -2,12 +2,15 @@
   "thresholds": {
     "warning": 0.75,
     "critical": 0.90,
-    "recoveryLine": 0.65
+    "recoveryLine": 0.65,
+    "mitigationTarget": 0.45
   },
   "compression": {
     "keepRecentMessages": 8,
     "offloadBatchSize": 6,
-    "minCompressionCharThreshold": 200
+    "minCompressionCharThreshold": 200,
+    "offloadMinBlockTokens": 256,
+    "pinFirstUnits": 1
   },
   "memoryPruning": {
     "priorityThreshold": 0.35,
@@ -18,6 +21,19 @@
     "minVictimTokens": 300,
     "stubHeadChars": 800,
     "stubTailChars": 400
+  },
+  "janitor": {
+    "enabled": false,
+    "batchSize": 12,
+    "maxEntryChars": 4000,
+    "maxPromptChars": 60000,
+    "maxTokens": 2500,
+    "timeoutMs": 90000,
+    "failBackoffMs": 900000
+  },
+  "kernelSnapshots": {
+    "enabled": true,
+    "minGapMinutes": 10
   },
   "observability": {
     "maxLogEntries": 200,

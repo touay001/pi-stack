@@ -293,6 +293,37 @@ function recentProtectedIds(messages: PiMessage[], keepUnits: number, tokenBudge
 	return ids;
 }
 
+/**
+ * Ids of the FIRST pinUnits conversation units (the task anchor — same unit
+ * model and skip rules as offloadStaleTurns' victim selection). Merged into
+ * the Layer-1 protected set: a pinned anchor whose toolResults still get
+ * stubbed would be half a pin.
+ */
+function pinnedFirstUnitIds(messages: PiMessage[], pinUnits: number, manifestCustomType: string): Set<string> {
+	const ids = new Set<string>();
+	if (pinUnits <= 0) return ids;
+	let units = 0;
+	for (let i = 0; i < messages.length && units < pinUnits; i++) {
+		const role = messages[i]?.role;
+		if (role === "system") continue;
+		if (role === "toolResult") continue; // belongs to the previous unit
+		if (role === "custom" && messages[i].customType === manifestCustomType) continue; // ephemeral
+		if (role !== "user" && role !== "assistant" && role !== "custom"
+			&& role !== "bashExecution" && role !== "branchSummary" && role !== "compactionSummary") continue;
+
+		let j = i;
+		while (j < messages.length) {
+			ids.add(stableMsgId(messages[j]) ?? UNTRACKED_MSG);
+			j++;
+			if (j < messages.length && messages[j].role === "toolResult") continue;
+			break;
+		}
+		units++;
+		i = j - 1;
+	}
+	return ids;
+}
+
 function collectToolItems(messages: PiMessage[], protectedIds?: Set<string>): ToolResultItem[] {
 	// pi's tool results use role "toolResult" (NOT "tool") — see pi's
 	// convertToLlm/messages.js. Matching "tool" matched nothing, which is
@@ -615,6 +646,7 @@ export default function contextBudget(pi: PiExtensionApi): void {
 					maxUnits: CONFIG.RESUME_MAX_UNITS,
 					tokenBudget: Math.floor(manager.effectiveCapacity * CONFIG.RESUME_WINDOW_RATIO),
 					skipCustomType: MANIFEST_CUSTOM_TYPE,
+					pinFirstUnits: cfg.compression.pinFirstUnits,
 				});
 				if (plan.totalUnits > plan.keptUnits) {
 					const overflow = offloadStaleTurns(
@@ -623,6 +655,8 @@ export default function contextBudget(pi: PiExtensionApi): void {
 						Math.max(0, plan.keptUnits),
 						MANIFEST_CUSTOM_TYPE,
 						Math.max(1, plan.totalUnits), // archive the whole overflow in one pass
+						0, // block alignment is a steady-state WAVE policy — resume overflow must archive every unit so the plan's arithmetic stays exact
+						cfg.compression.pinFirstUnits, // pinned head units survive resume exactly as the plan tallies them
 					);
 					if (overflow.archivedIds.size > 0) {
 						for (const id of overflow.archivedIds) archivedSoFar.add(id);
@@ -699,6 +733,8 @@ export default function contextBudget(pi: PiExtensionApi): void {
 				cfg.compression.keepRecentMessages,
 				Math.floor(CONFIG.RECENT_PROTECT_RATIO * manager.effectiveCapacity),
 			);
+			// Task-anchor pin joins the protected set — see pinnedFirstUnitIds.
+			for (const id of pinnedFirstUnitIds(workingMessages, cfg.compression.pinFirstUnits, MANIFEST_CUSTOM_TYPE)) protectedIds.add(id);
 			const toolItems = collectToolItems(workingMessages, protectedIds);
 			if (toolItems.length > 0) {
 				const tr = truncateToolResults(toolItems, {
@@ -764,12 +800,14 @@ export default function contextBudget(pi: PiExtensionApi): void {
 					if (dynamicDeficit <= 0 && !(evaluation.recommendCompaction && wave === 0)) break;
 
 					const offload = offloadStaleTurns(
-			workingMessages,
-			sessionId,
-			cfg.compression.keepRecentMessages,
-			MANIFEST_CUSTOM_TYPE,
-			cfg.compression.offloadBatchSize,
-	);
+						workingMessages,
+						sessionId,
+						cfg.compression.keepRecentMessages,
+						MANIFEST_CUSTOM_TYPE,
+						cfg.compression.offloadBatchSize,
+						cfg.compression.offloadMinBlockTokens,
+						cfg.compression.pinFirstUnits,
+					);
 					if (offload.archivedIds.size === 0) break; // nothing new to archive
 
 					newlyArchived.push(...workingMessages.filter((m) => offload.archivedIds.has(stableMsgId(m) ?? UNTRACKED_MSG)));
@@ -783,7 +821,7 @@ export default function contextBudget(pi: PiExtensionApi): void {
 						tokensSaved: offload.tokensRemoved,
 					});
 
-					console.info(`[context-budget] Layer 4 wave ${wave + 1}: archived ${offload.archivedIds.size} turns (~${offload.tokensRemoved} tokens), deficit now ${Math.max(0, dynamicDeficit)}`);
+					console.info(`[context-budget] Layer 4 wave ${wave + 1}: archived ${offload.archivedIds.size} turns in ${offload.blocks} block(s) (~${offload.tokensRemoved} tokens), deficit now ${Math.max(0, dynamicDeficit)}`);
 				}
 
 				if (l4Verdict.allowed && newlyArchived.length > 0) {

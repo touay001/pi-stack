@@ -38,10 +38,15 @@ export interface ResumeWindowPlan {
  * The most recent unit is kept whole even if it alone exceeds the budget:
  * the model must see the latest observation; the budget sizes the window, it
  * never amputates the live turn.
+ *
+ * pinFirstUnits: the FIRST N units (the task anchor, matching offloadStaleTurns'
+ * own pin) count as kept regardless of the tail walk — otherwise the plan would
+ * tally pinned units as droppable overflow while the offload path refuses to
+ * archive them, and the resume sizing/logs would lie.
  */
 export function planResumeWindow(
 	messages: Array<{ role?: string; customType?: string }>,
-	opts: { maxUnits: number; tokenBudget: number; skipCustomType?: string | null },
+	opts: { maxUnits: number; tokenBudget: number; skipCustomType?: string | null; pinFirstUnits?: number },
 ): ResumeWindowPlan {
 	// Forward scan builds unit boundaries (identical rules to offloadStaleTurns).
 	const units: Array<{ tokens: number }> = [];
@@ -66,14 +71,17 @@ export function planResumeWindow(
 		i = j - 1;
 	}
 
+	const pinCount = Math.max(0, Math.min(opts.pinFirstUnits ?? 0, units.length));
 	let keptUnits = 0;
 	let keptTokens = 0;
 	let droppedTokens = 0;
 	for (let u = units.length - 1; u >= 0; u--) {
 		const unit = units[u];
-		if (keptUnits >= opts.maxUnits) { droppedTokens += unit.tokens; continue; }
+		const pinned = u < pinCount;
+		if (!pinned && keptUnits >= opts.maxUnits) { droppedTokens += unit.tokens; continue; }
 		// First (newest) unit is unconditional; the budget gates everything older.
-		if (keptUnits > 0 && keptTokens + unit.tokens > opts.tokenBudget) { droppedTokens += unit.tokens; continue; }
+		// Pinned head units are likewise unconditional — see the doc note above.
+		if (!pinned && keptUnits > 0 && keptTokens + unit.tokens > opts.tokenBudget) { droppedTokens += unit.tokens; continue; }
 		keptUnits++;
 		keptTokens += unit.tokens;
 	}
