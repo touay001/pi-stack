@@ -1,0 +1,39 @@
+# llama.cpp embedding server — bge-small-en-v1.5 (CPU-only, loopback :8082)
+# Serves OpenAI-compatible /v1/embeddings for the context-budget deduper
+# (semantic near-duplicate detection over offloaded ledger entries).
+# CPU-ONLY on purpose: the GPUs belong to llama-swap's chat models; this
+# server must never grab VRAM. Port 8082 avoids the dormant vllm :8081 entry
+# in config/pi/models.json.
+#
+# Install:  cp this file to ~/.config/systemd/user/llama-embed.service
+#           systemctl --user daemon-reload && systemctl --user enable --now llama-embed
+# Verify:   curl -s http://127.0.0.1:8082/health
+#           curl -s http://127.0.0.1:8082/v1/embeddings -d '{"model":"bge-small-en-v1.5","input":["ping"]}'
+[Unit]
+Description=llama.cpp embedding server (bge-small-en-v1.5, CPU only)
+After=network.target
+
+[Service]
+WorkingDirectory=/home/akram
+# hide every GPU from the CUDA backend — embeddings on CPU only
+Environment=CUDA_VISIBLE_DEVICES=
+# llama-server links its build tree's libs — required for the binary to run at all
+Environment=LD_LIBRARY_PATH=/home/akram/.config/llama.cpp-0b1bad1/build/bin
+
+ExecStart=/home/akram/.config/llama.cpp-0b1bad1/build/bin/llama-server \
+    --host 127.0.0.1 \
+    --port 8082 \
+    --embedding \
+    --pooling cls \
+    -m /home/akram/models/bge/bge-small-en-v1.5-q8_0.gguf \
+    -c 1024 \
+    -t 4 -tb 4 \
+    -ngl 0
+
+# small and reliable — restart is cheap (no multi-GB load like the chat models)
+Restart=on-failure
+RestartSec=3
+MemoryMax=512M
+
+[Install]
+WantedBy=default.target
