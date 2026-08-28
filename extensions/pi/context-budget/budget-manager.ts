@@ -67,7 +67,6 @@ export class ContextBudgetManager {
 	private anchoredUsageTokens = 0;
 	private contextWindow: number;
 	private totalInputTokens = 0;
-	private totalOutputTokens = 0;
 
 	// In-memory structured manifest registry tracking offloaded data
 	private livingManifest: Map<string, { gist: string; size: number }> = new Map();

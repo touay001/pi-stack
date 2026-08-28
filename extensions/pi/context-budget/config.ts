@@ -333,20 +333,8 @@ export function loadConfig(): ContextBudgetConfig {
 	return mergeDefaults(DEFAULT_CONFIG, { ...EXAMPLE_CONFIG, ...user });
 }
 
-/** Save current effective config back to disk (for /budget --save or CLI tools) */
-export function saveConfig(cfg: ContextBudgetConfig): void {
-	const filePath = getConfigFilePath();
-	if (!filePath) return;
-
-	try {
-		const dir = path.dirname(filePath);
-		fs.mkdirSync(dir, { recursive: true });
-		fs.writeFileSync(filePath, JSON.stringify(cfg, null, 2), "utf8");
-	} catch (err) {
-		console.error(`[context-budget] ❌ Failed to save config to ${filePath}: ${(err as Error).message}`);
-		throw err;
-	}
-}
+// NOTE (2026-08-27 cleanup): the former saveConfig() export was removed — zero callers anywhere in the repo.
+// Re-add a config writer only if/when a /budget --save CLI surface actually ships.
 
 // ---------------------------------------------------------------------------
 // Deep merge helper — only overwrites at keys present in `overrides`
@@ -423,48 +411,9 @@ export function applyModelOverrides(cfg: ContextBudgetConfig, modelId: string): 
 	return effective;
 }
 
-// ---------------------------------------------------------------------------
-// Validation helpers — for /budget --validate or CLI tools
-// ---------------------------------------------------------------------------
-
-export interface ValidationResult {
-	valid: boolean;
-	errors: string[];
-	warnings: string[];
-}
-
-export function validateConfig(cfg: ContextBudgetConfig): ValidationResult {
-	const errors: string[] = [];
-	const warnings: string[] = [];
-
-	if (cfg.thresholds.warning <= 0 || cfg.thresholds.warning >= 1) {
-		errors.push("warning threshold must be between 0 and 1");
-	}
-	if (cfg.thresholds.critical <= 0 || cfg.thresholds.critical > 1) {
-		errors.push("critical threshold must be between 0 and 1");
-	}
-	if (!Number.isFinite(cfg.thresholds.mitigationTarget) || cfg.thresholds.mitigationTarget <= 0 || cfg.thresholds.mitigationTarget >= 1) {
-		errors.push("mitigation target must be a finite number between 0 and 1");
-	}
-	if (cfg.thresholds.mitigationTarget >= cfg.thresholds.warning) {
-		warnings.push(
-			`mitigation target (${(cfg.thresholds.mitigationTarget * 100).toFixed(0)}%) is ≥ warning ${(cfg.thresholds.warning * 100).toFixed(0)}% — mitigation would never trigger early`,
-		);
-	}
-	if (cfg.thresholds.warning >= cfg.thresholds.critical) {
-		warnings.push(
-			`warning (${(cfg.thresholds.warning * 100).toFixed(0)}%) is ≥ critical ${(cfg.thresholds.critical * 100).toFixed(0)}% — likely unintended`,
-		);
-	}
-	if (cfg.compression.keepRecentMessages < 2) {
-		warnings.push("keepRecentMessages should be at least 2 to protect active context");
-	}
-	if (cfg.observability.maxLogEntries < 10 || cfg.observability.maxLogEntries > 5000) {
-		warnings.push(`maxLogEntries (${cfg.observability.maxLogEntries}) is outside recommended range [10, 5000]`);
-	}
-
-	return { valid: errors.length === 0, errors, warnings };
-}
+// NOTE (2026-08-27 cleanup): the former validateConfig() export was removed — zero callers anywhere in the repo.
+// Runtime config safety is fully covered by mergeDefaults()'s load-time clamping (warning<critical, recovery<warning,
+// mitigationTarget finite & < warning). Re-add a validator only if/when a /budget --validate CLI surface ships.
 
 // ---------------------------------------------------------------------------
 // Public API surface

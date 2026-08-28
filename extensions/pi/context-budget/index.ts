@@ -1,5 +1,4 @@
 import { initializeBudgetManager, type ContextBudgetManager } from "./budget-manager.js";
-import { SourceCategory } from "./layer-compression.js";
 import { pruneMemories, withLedgerData, setAccessLedgerCap, type MemoryItem } from "./layer-memory-prune.js";
 import { truncateToolResults, type ToolResultItem } from "./layer-tool-truncate.js";
 import {
@@ -30,7 +29,7 @@ import { extractManifestGist } from "./manifest-gist.js";
 import { ANTI_LOOP_DEFAULTS, MitigationThrottle, type ThrottleVerdict } from "./mitigation-throttle.js";
 import { planResumeWindow, shouldSnapshot } from "./session-resume.js";
 
-import { promises as fsp, existsSync } from "node:fs";
+import { existsSync } from "node:fs";
 import * as path from "path";
 
 // ---------------------------------------------------------------------------
@@ -124,7 +123,6 @@ export const CONFIG = {
 	// "+N earlier entries" line — a 258-row table was 6-7k tokens of
 	// attention-scattering every call and grew 2 rows per call)
 	MANIFEST_MAX_ROWS: 20,
-	// Output re-clamp (see before_provider_request hook below)
 	// Output re-clamp (see before_provider_request hook below).
 	// OUTPUT_TOKEN_FLOOR is the max_tokens floor: whenever pi's clamp lands
 	// BELOW this on ANY turn we raise it to a safe allowance. Raised from 2048
@@ -259,22 +257,6 @@ function getMessageTextLength(m: PiMessage): number {
 		.join("\n").length;
 	}
 	return 0;
-}
-
-function getSourceCategory(m: PiMessage): SourceCategory {
-	if (!m) return SourceCategory.GENERAL_TEXT;
-	switch (m.customType ?? m.role) {
-		case "system":
-			return SourceCategory.SYSTEM_PROMPT;
-		case "user":
-			return SourceCategory.USER_MESSAGE;
-		case "tool":
-			return SourceCategory.TOOL_OUTPUT;
-		case "assistant":
-			return SourceCategory.ASSISTANT_RESPONSE;
-		default:
-			return SourceCategory.GENERAL_TEXT;
-	}
 }
 
 /**
