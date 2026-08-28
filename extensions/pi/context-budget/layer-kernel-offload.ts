@@ -449,6 +449,46 @@ export function invalidateLedgerCache(sessionId: string): void {
     ledgerCache.delete(ledgerPathForSession(sessionId));
 }
 
+/** Ledger row count + raw JSONL byte size, cached-snapshot backed (one stat() at most — no parse, no stringify). Replaces the footer's old O(archive) JSON.stringify estimate; file bytes are the honest "archive size" number anyway. */
+export function ledgerStats(sessionId: string): { rows: number; bytes: number } {
+    const snap = loadLedger(ledgerPathForSession(sessionId));
+    return { rows: snap.entries.length, bytes: snap.size };
+}
+
+// ── Incremental kernel-sync planning ────────────────────────────────────
+// syncEntriesToKernel used to reassign the ENTIRE ledger as one Python
+// literal on every context event — O(archive) stringify + ZMQ transfer +
+// IPython compile per LLM call, even in NORMAL state with an unchanged
+// ledger (the ANALYSIS.md "O(ledger) per call" risk; the M5/H3-lite cache
+// only fixed the disk-read half). The plan turns the push into skip /
+// append-delta / full-reassign from a per-session watermark of rows already
+// resident in the kernel variable. Append-only preserves the manifest's
+// `varName[absoluteIndex]` contract (kernel-list position == ledger file
+// order) as long as the delta is EXACTLY the ledger suffix — out-of-band
+// appends (janitor summaries, sidecar kernel_state rows) are absorbed for
+// free because the watermark counts file rows, not our own writes.
+
+export type KernelSyncPlan =
+    | { mode: "skip" }
+    | { mode: "full"; entries: Array<Record<string, unknown>> }
+    | { mode: "append"; delta: Array<Record<string, unknown>>; from: number };
+
+export function computeSyncPlan(
+    entries: Array<Record<string, unknown>>,
+    watermark: number | undefined,
+): KernelSyncPlan {
+    if (entries.length === 0) return { mode: "skip" };
+    // Unknown/invalid baseline (fresh process, kernel reboot, ledger shrunk
+    // below the watermark) → full reassignment re-establishes both the
+    // variable and the baseline. watermark 0 also takes full: `var += [...]`
+    // on a missing name would raise NameError inside the kernel.
+    if (watermark === undefined || watermark <= 0 || watermark > entries.length) {
+        return { mode: "full", entries };
+    }
+    if (watermark === entries.length) return { mode: "skip" };
+    return { mode: "append", delta: entries.slice(watermark), from: watermark };
+}
+
 // ── Recall-hot set (compaction-aware recall / §recall-hot) ────────────────
 // When budget.recall returns a ledger entry, that content has just been paid for and is actively in use. Its original turn may re-enter the prompt view later — state-machine relaxation to NORMAL (§4.3 reversibility), or torn-tail recovery dropping its id from dedup — and immediately re-archiving it would thrash: retrieve → truncate → retrieve again. So recalled ids are marked "hot" here, excluded from offload victim selection, until they age out of the recent window; HOT_TTL_MS approximates that window (we can't read pi's internal recency directly).
 // Ids must be stableMsgId values — the same id space as ledger entries and unit.ids.

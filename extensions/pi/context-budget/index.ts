@@ -15,6 +15,8 @@ import {
 	partitionByLiveCopy,
 	RECALL_COPY_TTL_MS,
 	ledgerPathForSession,
+	ledgerStats,
+	computeSyncPlan,
 	readEpoch,
 	bumpEpoch,
 	snapshotDirForSession,
@@ -231,9 +233,12 @@ function updateFooterStatus(ctx: PiContext): void {
 		const sessionId = ctx?.sessionManager?.getSessionId?.();
 		if (!sessionId) return;
 
-		const ledger = readLedgerEntries(sessionId);
-		const offTokens = Math.round(JSON.stringify(ledger).length / 4);
-		const parts = [`off:${ledger.length}t`, `archive≈${fmtTokens(offTokens)}`];
+		// Cached-snapshot stats (one stat() at most) — the old form stringified
+		// the whole archive on every call just to size it: O(ledger) CPU per
+		// LLM request for a footer estimate. File bytes are the honest number.
+		const { rows: ledgerRows, bytes: ledgerBytes } = ledgerStats(sessionId);
+		const offTokens = Math.round(ledgerBytes / 4);
+		const parts = [`off:${ledgerRows}t`, `archive≈${fmtTokens(offTokens)}`];
 		if (recallCount > 0) parts.push(`recall:${recallCount}`);
 
 		// Model name + thinking level live on the footer's line 2 (tok-per-sec
@@ -362,11 +367,50 @@ function applyMemoryPruning(messages: PiMessage[], prunedIds: Set<string>): PiMe
 	/** Re-clamp fires every request while pi's estimate stays stale — warn once. */
 	const reClampSeen = new Set<string>(); // session ids already diagnosed for a re-clamp (keeps the log tidy)
 
-async function syncEntriesToKernel(client: SidecarClient, varName: string, entries: Array<Record<string, unknown>>, ctx: PiContext): Promise<void> {
-	const code = `${varName} = ${JSON.stringify(entries)}`;
+// ── Incremental kernel sync (per-session watermark) ─────────────────────
+// Rows of the session ledger already resident in the kernel variable.
+// Validity relies on pi awaiting context handlers sequentially per session
+// (never two concurrent syncs of ONE session — different sessions key
+// different entries and serialize on the sidecar's op queue anyway) plus the
+// onBoot/onExit resets registered in contextBudget(). Any run failure drops
+// the session's watermark, so the next call re-sends in full — a half-applied
+// append can never silently corrupt the manifest's index contract.
+const kernelSyncWatermark = new Map<string, number>();
+
+function resetKernelSyncWatermarks(): void {
+	if (kernelSyncWatermark.size > 0) {
+		console.info("[context-budget] kernel lifecycle event: ledger-sync watermarks reset — next sync reassigns in full");
+	}
+	kernelSyncWatermark.clear();
+}
+
+async function syncEntriesToKernel(
+	client: SidecarClient,
+	sessionId: string,
+	varName: string,
+	entries: Array<Record<string, unknown>>,
+): Promise<void> {
+	const plan = computeSyncPlan(entries, kernelSyncWatermark.get(sessionId));
+	if (plan.mode === "skip") return;
+	const rows = plan.mode === "full" ? plan.entries : plan.delta;
+	const code = plan.mode === "full"
+		? `${varName} = ${JSON.stringify(rows)}`
+		: `${varName} += ${JSON.stringify(rows)}`; // list __iadd__ ≡ in-place extend
 	try {
-		await client.run(code, 30);
+		const res = await client.run(code, 30);
+		if (res.status !== "ok") {
+			// Unknown kernel state (error/dead/…) — drop the baseline so the
+			// next call reassigns rather than appending onto a partial list.
+			kernelSyncWatermark.delete(sessionId);
+			console.warn(`[context-budget] Kernel sync of offloaded turns failed (status: ${res.status})`);
+			return;
+		}
+		kernelSyncWatermark.set(sessionId, entries.length);
+		if (plan.mode === "append") {
+			console.info(`[context-budget] kernel sync: appended ${rows.length} ledger row(s) → ${entries.length} total`);
+		}
 	} catch (err) {
+		kernelSyncWatermark.delete(sessionId);
 		console.warn(`[context-budget] Kernel sync of offloaded turns failed: ${String(err)}`);
 	}
 }
@@ -455,7 +499,7 @@ async function refreshIPythonContextStore(sessionId: string, ctx: PiContext): Pr
 			// Bind to a const so the narrowed type survives into the async closure below.
 			const sidecar: SidecarClient = client;
 			if (sidecar.isAlive()) {
-				await syncEntriesToKernel(sidecar, varName, entries, ctx);
+				await syncEntriesToKernel(sidecar, sessionId, varName, entries);
 			} else if (!sidecarBootStarted) {
 				// Lazy background boot so the NEXT call syncs — mirrors
 				// kernel-context-store.ts ensure() params.
@@ -468,7 +512,7 @@ async function refreshIPythonContextStore(sessionId: string, ctx: PiContext): Pr
 			migrateLegacyOffload();
 			const outdir = sessionFile ? `${sessionFile}.pyout.d` : `${OFFLOAD_DIR}/${key}-blobs`;
 				sidecar.ensure({ workdir, outdir })
-					.then(() => syncEntriesToKernel(sidecar, varName, entries, ctx))
+					.then(() => syncEntriesToKernel(sidecar, sessionId, varName, entries))
 					.catch((err: unknown) => console.warn(`[context-budget] Background sidecar boot failed: ${String(err)}`));
 			}
 		}
@@ -488,6 +532,13 @@ export default function contextBudget(pi: PiExtensionApi): void {
 	// it never races an in-flight cell. No snapshot (meta.json absent) →
 	// payload-only mode stands and nothing happens.
 	const sharedSidecar = getSharedSidecarClient();
+	// Kernel (re)boot or death invalidates EVERY session's ledger-sync
+	// watermark — the _ctxstore_offloaded_* variable dies with the kernel
+	// (snapshots skip underscore-prefixed names, sidecar.py), so a stale
+	// watermark would skip a needed full re-send and the manifest's
+	// varName[i] pointers would dangle against a missing variable.
+	sharedSidecar.onBoot(() => resetKernelSyncWatermarks());
+	sharedSidecar.onExit(() => resetKernelSyncWatermarks());
 	sharedSidecar.onBoot(() => {
 		const sid = lastSessionId;
 		if (!sid) return;
