@@ -94,6 +94,22 @@ uv venv "$V" --python python3 && uv pip install -r <dir>/extensions/pi/kernel/re
 # or `set -gx XDG_STATE_HOME <dir>` first (also needed for any XDG-override run).
 ```
 
+### 6. Embedding server (semantic dedup; degrades gracefully without it)
+
+The budget manager's Layer 4d marks near-duplicate archived turns via a local
+CPU-side llama.cpp embeddings server (bge-small-en-v1.5, loopback :8082, 139 MB
+RSS, **never touches the GPUs**). Restore it on a fresh box from `RESTORE.md`
+§1 (35 MB GGUF) + §2b (systemd unit ships in `systemd/llama-embed.service`).
+Quick check once enabled:
+
+```sh
+curl -s http://127.0.0.1:8082/v1/embeddings -H 'Content-Type: application/json' \
+  -d '{"model":"bge-small-en-v1.5","input":["ping"]}'    # → {"data":[{"embedding":[…384…]…
+```
+
+Missing/down = harmless: the deduper no-ops with a 15-min backoff; set
+`dedup.enabled: false` in `~/.config/pi_stack/config.json` to silence it.
+
 ## Layout after install — what landed where
 
 ```text

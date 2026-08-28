@@ -18,8 +18,9 @@ GGUFs referenced by `config/llama-swap/config.yaml`, under `~/models/`:
 | model id | file (under ~/models/) |
 |---|---|
 | qwen2.5-coder | `Qwen2.5/qwen2.5-coder-3b-instruct-q4_k_m.gguf` |
-| muse-glimmer | `Muse-Glimmer-30B-GGUF/muse-glimmer-30B-kquant-17gb.gguf` |
+| muse-glimmer | `Muse-Glimmer-30B-GGUF/muse-glimmer-30b-kquant-17gb.gguf` |
 | ornith1.0-35b-nvfp4 | `Ornith-1.0-GGUF/ornith1.0-35b-NVFP4-MTP.gguf` |
+| bge-small-en-v1.5 (dedup) | `bge/bge-small-en-v1.5-q8_0.gguf` (35 MB — `ggml-org/bge-small-en-v1.5-Q8_0-GGUF` on HF) |
 
 Exact paths are in the config; adjust there if your layout differs.
 
@@ -37,6 +38,21 @@ curl -L -o ~/.local/bin/llama-swap \
   https://github.com/mostlygeek/llama-swap/releases/download/v240/llama-swap-linux-amd64
 chmod +x ~/.local/bin/llama-swap
 ```
+
+### 2b. Embedding server (budget-manager semantic dedup — CPU-only :8082)
+
+Serves `/v1/embeddings` for the context-budget deduper (near-duplicate marks over
+the offload ledger). CPU-only by construction — never touches the GPUs llama-swap
+owns; 139 MB RSS. The unit ships in this repo:
+
+```sh
+cp ~/Projects/pi-stack/systemd/llama-embed.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now llama-embed
+curl -s http://127.0.0.1:8082/health          # {"status":"ok"}
+```
+
+Without it the extension still works — the deduper no-ops with a 15-min backoff
+(config `dedup.enabled: false` silences it entirely).
 
 ## 3. This repo + configs
 
