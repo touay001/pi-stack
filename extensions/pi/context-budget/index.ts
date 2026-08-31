@@ -29,7 +29,7 @@ import { loadConfig } from "./config.js";
 import { maybeRunJanitor } from "./janitor.js";
 import { maybeRunDeduper, readDupMap } from "./dedup.js";
 import { getSharedSidecarClient, type SidecarClient, type RestoreReport } from "../kernel/sidecar-client.js";
-import { extractManifestGist } from "./manifest-gist.js";
+import { buildManifestLayout } from "./manifest-layout.js";
 import { ANTI_LOOP_DEFAULTS, MitigationThrottle, type ThrottleVerdict } from "./mitigation-throttle.js";
 import { planResumeWindow, shouldSnapshot } from "./session-resume.js";
 import { runStartupGuard } from "./startup-guard.js";
@@ -128,6 +128,13 @@ export const CONFIG = {
 	// "+N earlier entries" line — a 258-row table was 6-7k tokens of
 	// attention-scattering every call and grew 2 rows per call)
 	MANIFEST_MAX_ROWS: 20,
+	// Layer A of the two-layer manifest: one row per merge-block (see
+	// manifest-layout.ts). 32 blocks × ≥256 archived tokens/block covers ≥8k
+	// tokens of "what happened where" in ~32 stable rows — the session map
+	// that slice(-MANIFEST_MAX_ROWS) could never give. Older blocks fold into
+	// a single "+N earlier blocks" recall line. Layer B (recent detail) still
+	// uses MANIFEST_MAX_ROWS per-entry rows.
+	MAP_MAX_BLOCKS: 32,
 	// Output re-clamp (see before_provider_request hook below).
 	// OUTPUT_TOKEN_FLOOR is the max_tokens floor: whenever pi's clamp lands
 	// BELOW this on ANY turn we raise it to a safe allowance. Raised from 2048
@@ -471,15 +478,6 @@ async function refreshIPythonContextStore(sessionId: string, ctx: PiContext): Pr
 		const varName = `_ctxstore_offloaded_${key}`;
 
 		let manifestLines = `\n\n### 📋 LIVING MANIFEST (ACTIVE CONTEXT ANCHOR)\n`;
-		manifestLines += `| Variable Pointer | Content Origin / Tracked Gist | State Status |\n`;
-		manifestLines += `| :--- | :--- | :--- |\n`;
-
-		// Cap the table: a 258-row manifest was 6-7k tokens of attention
-		// scattering in every prompt (and grew 2 rows/call in agentic loops).
-		// Show the most recent rows; absolute indexes are preserved so
-		// `varName[index]` references stay valid.
-		const shown = entries.slice(-CONFIG.MANIFEST_MAX_ROWS);
-		const hidden = entries.length - shown.length;
 		// H1: offloaded content (bash pipelines, code) may contain `|` or backticks,
 		// which would corrupt the markdown table — escape them in every cell.
 		const escapeCell = (s: string) => s.replace(/([|`])/g, "\\$1");
@@ -493,34 +491,65 @@ async function refreshIPythonContextStore(sessionId: string, ctx: PiContext): Pr
 		// full gist rows of attention-scattering noise. Content stays fully
 		// recallable by id (fidelity contract); only the RENDERING collapses.
 		const dups = readDupMap(sessionId);
-		shown.forEach((e, idx) => {
-			const absoluteIndex = hidden + idx;
-			if (e.kind === "summary") {
-				// Janitor digest row — one compact pointer per batch of archived entries.
-				const n = Array.isArray(e.sourceIds) ? e.sourceIds.length : 0;
-				const gistSource = typeof e.text === "string" ? e.text : JSON.stringify(e);
-				// Role-aware extraction — digest rows are prose so they take the plain-text path.
-				const gistSummary = escapeCell(extractManifestGist(gistSource));
-				manifestLines += `| \`${varName}[${absoluteIndex}]\` | 🧾 janitor digest of ${n} archived entries — ${gistSummary} | ${liveStatus} |\n`;
-				return;
-			}
-			const dup = dups[String(e.id)];
-			if (dup) {
-				manifestLines += `| \`${varName}[${absoluteIndex}]\` | ⧉ near-dup of \`${escapeCell(dup.of)}\` (cos ${dup.cos}) — see the canonical row | ${liveStatus} |\n`;
-				return;
-			}
-			// Ledger content may be an object (serialized content blocks) — coerce to string first.
-			const gistSource = typeof e.text === "string" ? e.text
-				: typeof e.content === "string" ? e.content
-				: JSON.stringify(e.content ?? e);
-			// Role-aware extraction — visible text beats thinking; skips JSON trace prefixes.
-			const gistSummary = escapeCell(extractManifestGist(gistSource));
-			// e.role is not guaranteed on the ledger entry shape — guard before use.
-			const roleLabel = typeof e.role === "string" ? e.role.toUpperCase() : "UNKNOWN";
-			manifestLines += `| \`${varName}[${absoluteIndex}]\` | ${escapeCell(roleLabel)} turn trace — ${gistSummary} | ${liveStatus} |\n`;
+
+		// ── Two-layer layout (manifest-layout.ts) ─────────────────────────────
+		// Layer A = stable session map (one row per merge-block + janitor digests)
+		// that does NOT scroll out as the archive grows; Layer B = per-entry
+		// recent detail for the current loop. The old slice(-N) tail window
+		// inverted information value: it showed recent-loop echoes (still
+		// semi-remembered via recent-window protection) and permanently buried
+		// the early/mid-session material the model was actually losing, while
+		// kernel_state bookkeeping rows stole window slots. Absolute indexes
+		// remain positions in the FULL ledger (kernel-sync contract intact);
+		// block rows expose inclusive `varName[first..last]` ranges.
+		const layout = buildManifestLayout(entries, {
+			maxBlocks: CONFIG.MAP_MAX_BLOCKS,
+			detailCount: CONFIG.MANIFEST_MAX_ROWS,
+			dups,
 		});
-		if (hidden > 0) {
-			manifestLines += `| … | **+${hidden} earlier entries omitted** — recover with \`budget.recall\` (text/id search) | 📦 deeper archive |\n`;
+		const tableHeader = `| Variable Pointer | Content Origin / Tracked Gist | State Status |\n| :--- | :--- | :--- |\n`;
+
+		const renderDetailRow = (row: typeof layout.detailRows[number]): string => {
+			if (row.kind === "summary") {
+				return `| \`${varName}[${row.absIdx}]\` | 🧾 janitor digest of ${row.sourceCount} archived entries — ${escapeCell(row.gist)} | ${liveStatus} |\n`;
+			}
+			const dupNote = row.dupOf ? `⧉ near-dup of \`${escapeCell(row.dupOf.of)}\` (cos ${row.dupOf.cos}) — ` : "";
+			return `| \`${varName}[${row.absIdx}]\` | ${dupNote}${escapeCell(row.role)} turn trace — ${escapeCell(row.gist)} | ${liveStatus} |\n`;
+		};
+
+		if (layout.mode === "blocks") {
+			if (layout.mapRows.length > 0 || layout.foldedBlocks > 0) {
+				manifestLines += `\n**Layer A — session map** (stable; one row per archived block; \`varName[first..last]\` ranges are inclusive, single rows still addressable as \`varName[i]\`):\n\n`;
+				manifestLines += tableHeader;
+				for (const row of layout.mapRows) {
+					if (row.kind === "summary") {
+						manifestLines += `| \`${varName}[${row.absIdx}]\` | 🧾 janitor digest of ${row.sourceCount} archived entries — ${escapeCell(row.gist)} | ${liveStatus} |\n`;
+						continue;
+					}
+				const range = row.firstIdx === row.lastIdx ? `${row.firstIdx}` : `${row.firstIdx}..${row.lastIdx}`;
+				const dupMark = row.allDup ? "⧉ all near-dups — " : "";
+				const runNote = row.mergedBlocks > 1 ? `${row.mergedBlocks} similar blocks, ` : "";
+				manifestLines += `| \`${varName}[${range}]\` | 🗺 ${dupMark}${runNote}${escapeCell(row.role)} block (${row.count} entries) — ${escapeCell(row.gist)} | ${liveStatus} |\n`;
+				}
+				if (layout.foldedBlocks > 0) {
+					manifestLines += `| … | **+${layout.foldedBlocks} earlier blocks** (~${layout.foldedEntries} entries) — recover with \`budget.recall\` (text/id search) | 📦 deeper archive |\n`;
+				}
+			}
+			manifestLines += `\n**Layer B — recent detail** (newest archived entries):\n\n`;
+			manifestLines += tableHeader;
+			for (const row of layout.detailRows) manifestLines += renderDetailRow(row);
+		} else {
+			// Flat/legacy ledger (no blockIds): the old single-window shape,
+			// minus the kernel_state bookkeeping rows.
+			manifestLines += tableHeader;
+			for (const row of layout.detailRows) manifestLines += renderDetailRow(row);
+			// Count only RENDERABLE rows (kernel_state never was content) so the
+			// omitted-line never blames bookkeeping for the burial.
+			const renderable = entries.filter((e) => e.kind !== "kernel_state").length;
+			const hiddenContent = renderable - layout.detailRows.length;
+			if (hiddenContent > 0) {
+				manifestLines += `| … | **+${hiddenContent} earlier entries omitted** — recover with \`budget.recall\` (text/id search) | 📦 deeper archive |\n`;
+			}
 		}
 
 		// Dead-variable transparency (session resume Phase 3): objects stripped at
