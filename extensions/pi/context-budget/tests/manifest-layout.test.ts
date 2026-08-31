@@ -214,6 +214,39 @@ describe("buildManifestLayout — legacy + folding", () => {
 		expect(blocks[0]).toMatchObject({ mergedBlocks: 40, count: 40 });
 	});
 
+	it("digest rows are bounded: only the newest maxDigests stay in Layer A, older ones fold", () => {
+		// Healthy-janitor shape: ~1 digest per few archived entries, unbounded
+		// without the cap (the residual issue — summaries "never fold").
+		const entries: E[] = [];
+		for (let i = 0; i < 10; i++) {
+			entries.push(row({ id: `u${i}`, role: "user", blockId: `blk-${i}`, content: `task ${i}` }));
+			entries.push(row({ kind: "summary", id: `s${i}`, role: "janitor-digest", sourceIds: [`u${i}`], text: `digest ${i}` }));
+		}
+		const layout = buildManifestLayout(entries, { maxBlocks: 32, maxDigests: 3, detailCount: 0 });
+		const digests = layout.mapRows.filter((r) => r.kind === "summary") as any[];
+		expect(digests).toHaveLength(3);
+		expect(digests.map((d) => d.gist)).toEqual(["digest 7", "digest 8", "digest 9"]); // newest kept
+		expect(layout.foldedDigests).toBe(7);
+	});
+
+	it("identical blocks separated only by a FOLDED digest merge; a KEPT digest still breaks the run", () => {
+		const mk = (withDigest: boolean): E[] => {
+			const e: E[] = [
+				row({ id: "a0", role: "assistant", blockId: "blk-0", content: "same state" }),
+				row({ kind: "summary", id: "s0", role: "janitor-digest", sourceIds: ["a0"], text: "digest" }),
+				row({ id: "a1", role: "assistant", blockId: "blk-1", content: "same state" }),
+			];
+			return withDigest ? e : e.filter((x) => x.kind !== "summary");
+		};
+		// maxDigests 1 → digest kept → boundary → two block rows.
+		const kept = buildManifestLayout(mk(true), { maxBlocks: 32, maxDigests: 1, detailCount: 0 });
+		expect(kept.mapRows.filter((r) => r.kind === "block")).toHaveLength(2);
+		// maxDigests 0 → digest folded → blocks adjacent → merge into one run.
+		const folded = buildManifestLayout(mk(true), { maxBlocks: 32, maxDigests: 0, detailCount: 0 });
+		expect(folded.mapRows.filter((r) => r.kind === "block")).toHaveLength(1);
+		expect(folded.foldedDigests).toBe(1);
+	});
+
 	it("empty ledger → empty layout, no throw", () => {
 		const layout = buildManifestLayout([], OPTS);
 		expect(layout.mode).toBe("flat"); // no blocks → flat

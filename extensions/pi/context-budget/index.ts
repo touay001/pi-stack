@@ -135,6 +135,11 @@ export const CONFIG = {
 	// a single "+N earlier blocks" recall line. Layer B (recent detail) still
 	// uses MANIFEST_MAX_ROWS per-entry rows.
 	MAP_MAX_BLOCKS: 32,
+	// Layer A digest cap: janitor digests arrive ~1 per batchSize archived
+	// entries — linear, so without a cap a HEALTHY janitor eventually drowns
+	// the map in 🧾 rows (the map must not be sized by the starved-janitor
+	// rate it was built under). Newest kept, older fold into one recall line.
+	MAP_MAX_DIGESTS: 8,
 	// Output re-clamp (see before_provider_request hook below).
 	// OUTPUT_TOKEN_FLOOR is the max_tokens floor: whenever pi's clamp lands
 	// BELOW this on ANY turn we raise it to a safe allowance. Raised from 2048
@@ -504,6 +509,7 @@ async function refreshIPythonContextStore(sessionId: string, ctx: PiContext): Pr
 		// block rows expose inclusive `varName[first..last]` ranges.
 		const layout = buildManifestLayout(entries, {
 			maxBlocks: CONFIG.MAP_MAX_BLOCKS,
+			maxDigests: CONFIG.MAP_MAX_DIGESTS,
 			detailCount: CONFIG.MANIFEST_MAX_ROWS,
 			dups,
 		});
@@ -518,7 +524,7 @@ async function refreshIPythonContextStore(sessionId: string, ctx: PiContext): Pr
 		};
 
 		if (layout.mode === "blocks") {
-			if (layout.mapRows.length > 0 || layout.foldedBlocks > 0) {
+			if (layout.mapRows.length > 0 || layout.foldedBlocks > 0 || layout.foldedDigests > 0) {
 				manifestLines += `\n**Layer A — session map** (stable; one row per archived block; \`varName[first..last]\` ranges are inclusive, single rows still addressable as \`varName[i]\`):\n\n`;
 				manifestLines += tableHeader;
 				for (const row of layout.mapRows) {
@@ -531,9 +537,12 @@ async function refreshIPythonContextStore(sessionId: string, ctx: PiContext): Pr
 				const runNote = row.mergedBlocks > 1 ? `${row.mergedBlocks} similar blocks, ` : "";
 				manifestLines += `| \`${varName}[${range}]\` | 🗺 ${dupMark}${runNote}${escapeCell(row.role)} block (${row.count} entries) — ${escapeCell(row.gist)} | ${liveStatus} |\n`;
 				}
-				if (layout.foldedBlocks > 0) {
-					manifestLines += `| … | **+${layout.foldedBlocks} earlier blocks** (~${layout.foldedEntries} entries) — recover with \`budget.recall\` (text/id search) | 📦 deeper archive |\n`;
-				}
+			if (layout.foldedBlocks > 0 || layout.foldedDigests > 0) {
+				const foldParts: string[] = [];
+				if (layout.foldedBlocks > 0) foldParts.push(`**+${layout.foldedBlocks} earlier blocks** (~${layout.foldedEntries} entries)`);
+				if (layout.foldedDigests > 0) foldParts.push(`**+${layout.foldedDigests} earlier janitor digests**`);
+				manifestLines += `| … | ${foldParts.join(" and ")} — recover with \`budget.recall\` (text/id search) | 📦 deeper archive |\n`;
+			}
 			}
 			manifestLines += `\n**Layer B — recent detail** (newest archived entries):\n\n`;
 			manifestLines += tableHeader;

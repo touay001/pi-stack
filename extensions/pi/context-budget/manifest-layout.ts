@@ -78,6 +78,8 @@ export interface ManifestLayout {
 	foldedBlocks: number;
 	/** Entries inside folded blocks (reported in the fold line). */
 	foldedEntries: number;
+	/** Older janitor digests folded out of Layer A by the maxDigests cap. */
+	foldedDigests: number;
 	/** Layer B rows, chronological (newest content entries). */
 	detailRows: Array<DetailRow | SummaryRow>;
 }
@@ -85,6 +87,11 @@ export interface ManifestLayout {
 export interface ManifestLayoutOpts {
 	/** Max block rows in Layer A before older ones fold (newest kept). */
 	maxBlocks: number;
+	/** Max janitor-digest rows in Layer A before older ones fold (newest kept).
+	 *  Digests accumulate linearly (~1 per batchSize archived entries) — without
+	 *  a cap a healthy janitor would eventually drown the map in digest rows.
+	 *  Defaults to 8 when omitted. */
+	maxDigests?: number;
 	/** Layer B size: newest content entries rendered per-entry. */
 	detailCount: number;
 	/** Layer 4d near-dup marks (id → canonical). */
@@ -150,7 +157,7 @@ export function buildManifestLayout(entries: ReadonlyArray<Entry>, opts: Manifes
 			}
 		}
 		detailRows.reverse();
-		return { mode: "flat", mapRows: [], foldedBlocks: 0, foldedEntries: 0, detailRows };
+		return { mode: "flat", mapRows: [], foldedBlocks: 0, foldedEntries: 0, foldedDigests: 0, detailRows };
 	}
 
 	// ── Layer B selection first — its oldest index is the map/detail boundary.
@@ -204,19 +211,40 @@ export function buildManifestLayout(entries: ReadonlyArray<Entry>, opts: Manifes
 	}
 	cands.sort((a, b) => a.firstIdx - b.firstIdx);
 
-	// ── Run-collapse FIRST: agentic loops re-inject near-identical state each
+	// ── Digest folding FIRST: janitor digests accumulate linearly (~1 row per
+	//    batchSize archived entries) — with no cap a healthy janitor eventually
+	//    drowns the map in digest rows (the cap was designed against a STARVING
+	//    janitor's 2-per-258 rate; that must not be the contract). Newest
+	//    maxDigests kept, older ones fold into one recall line. Folding before
+	//    run-collapse lets identical blocks separated only by a FOLDED digest
+	//    merge; a KEPT digest still breaks the run — it is a visible semantic
+	//    boundary.
+	const summaryCands = cands.filter((c) => c.row.kind === "summary");
+	const maxDigests = opts.maxDigests ?? 8;
+	let foldedDigests = 0;
+	const foldedDigestSet = new Set<SummaryRow>();
+	if (summaryCands.length > maxDigests) {
+		foldedDigests = summaryCands.length - maxDigests;
+		// ascending by position → slice takes the OLDEST, keeping the newest.
+		for (const c of [...summaryCands].sort((a, b) => a.firstIdx - b.firstIdx).slice(0, foldedDigests)) {
+			foldedDigestSet.add(c.row as SummaryRow);
+		}
+	}
+	const unfolded = cands.filter((c) => !(c.row.kind === "summary" && foldedDigestSet.has(c.row)));
+
+	// ── Run-collapse: agentic loops re-inject near-identical state each
 	//    turn (progress buffers, retry banners) and each re-injection archives
 	//    as its own tiny block — a live session produced 32 consecutive map
 	//    rows reading "Task state re-injection. Step #9 is in progress", which
 	//    would have eaten the entire maxBlocks budget and folded 63 real blocks.
 	//    Consecutive block rows with the SAME anchor gist+role (or both fully
 	//    near-dup per Layer 4d marks) collapse into ONE row; a gist change
-	//    ("Step #9" → "Step #10") is real signal and breaks the run. Summary
-	//    rows between blocks break adjacency — digests are boundaries, not echoes.
+	//    ("Step #9" → "Step #10") is real signal and breaks the run. Kept
+	//    summary rows break adjacency — digests are boundaries, not echoes.
 	const similar = (a: BlockRow, b: BlockRow): boolean =>
 		(a.role === b.role && a.gist === b.gist) || (a.allDup && b.allDup);
 	const collapsed: Array<BlockRow | SummaryRow> = [];
-	for (const c of cands) {
+	for (const c of unfolded) {
 		const row = c.row;
 		const prev = collapsed[collapsed.length - 1];
 		if (row.kind === "block" && prev !== undefined && prev.kind === "block" && similar(prev, row)) {
@@ -228,8 +256,7 @@ export function buildManifestLayout(entries: ReadonlyArray<Entry>, opts: Manifes
 		collapsed.push(row);
 	}
 
-	// ── Then fold the OLDEST block rows beyond maxBlocks (summaries never
-	//    fold — they are the scarcest, highest-value rows in the map).
+	// ── Then fold the OLDEST block rows beyond maxBlocks.
 	const blockRows = collapsed.filter((r): r is BlockRow => r.kind === "block");
 	let foldedBlocks = 0;
 	let foldedEntries = 0;
@@ -244,5 +271,5 @@ export function buildManifestLayout(entries: ReadonlyArray<Entry>, opts: Manifes
 	}
 	const mapRows: Array<BlockRow | SummaryRow> = collapsed.filter((r) => !(r.kind === "block" && folded.has(r)));
 
-	return { mode: "blocks", mapRows, foldedBlocks, foldedEntries, detailRows };
+	return { mode: "blocks", mapRows, foldedBlocks, foldedEntries, foldedDigests, detailRows };
 }
