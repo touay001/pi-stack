@@ -149,6 +149,62 @@ describe("maybeRunDeduper — classification", () => {
 	});
 });
 
+describe("vec store read cache (hot-path guard)", () => {
+	it("a store file deleted behind the cache stops serving marks (absence propagates, like the ledger cache)", async () => {
+		const sid = freshSession("dd-cache");
+		seedLedger(sid, [
+			{ id: "u-1", role: "user", content: "a" },
+			{ id: "u-2", role: "user", content: "near a" },
+		]);
+		installFetch([[1, 0], NEAR]);
+		await maybeRunDeduper(sid, cfgWith({ batchSize: 2 }));
+		expect(readDupMap(sid)["u-2"]).toMatchObject({ of: "u-1" }); // cache primed with the saved store
+
+		// The file is the source of truth: once gone, readers must not keep serving
+		// the stale snapshot (mirrors loadLedger's ENOENT → EMPTY_LEDGER behavior).
+		fs.unlinkSync(vecStorePathForSession(sid));
+		expect(readDupMap(sid)).toEqual({});
+	});
+
+	it("saveStore invalidates — marks written by a later pass are visible immediately", async () => {
+		const sid = freshSession("dd-inval");
+		seedLedger(sid, [
+			{ id: "u-1", role: "user", content: "a" },
+			{ id: "u-2", role: "user", content: "b" },
+		]);
+		installFetch([[1, 0], FAR]);
+		await maybeRunDeduper(sid, cfgWith({ batchSize: 2 }));
+		expect(readDupMap(sid)["u-2"]).toBeUndefined(); // canonical — no mark yet
+
+		// New entry joins and is a near-dup of u-1 → the fresh write must invalidate
+		// the cached snapshot so readers see the new mark without a file change they
+		// caused themselves.
+		seedLedger(sid, [{ id: "u-3", role: "user", content: "near a" }]);
+		installFetch([NEAR]);
+		await maybeRunDeduper(sid, cfgWith({ batchSize: 1 }));
+		const dups = readDupMap(sid);
+		expect(dups["u-3"]).toMatchObject({ of: "u-1" });
+		expect(dups["u-2"]).toBeUndefined();
+	});
+
+	it("a failed pass never leaks unsaved marks through the cache (clone-before-mutate)", async () => {
+		const sid = freshSession("dd-noleak");
+		seedLedger(sid, [
+			{ id: "u-1", role: "user", content: "a" },
+			{ id: "u-2", role: "user", content: "b" },
+		]);
+		installFetch([[1, 0], FAR]);
+		await maybeRunDeduper(sid, cfgWith({ batchSize: 2 }));
+		const before = readDupMap(sid);
+
+		// A second batch that WOULD mark a near-dup, but the endpoint dies mid-pass.
+		seedLedger(sid, [{ id: "u-3", role: "user", content: "near a" }]);
+		installFetch(null); // HTTP 500
+		await maybeRunDeduper(sid, cfgWith({ batchSize: 1, failBackoffMs: 3_600_000 }));
+		expect(readDupMap(sid)).toEqual(before); // u-3 unmarked — nothing persisted, nothing leaked
+	});
+});
+
 describe("maybeRunDeduper — resilience", () => {
 	it("endpoint failure → backoff gates an immediate retry", async () => {
 		const sid = freshSession("dd-fail");

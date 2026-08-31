@@ -14,6 +14,12 @@ Environment=CUDA_SCALE_LAUNCH_QUEUES=4
 # llama-server links its build tree's libs — required for the binary to run at all
 Environment=LD_LIBRARY_PATH=/home/akram/.config/llama.cpp-0b1bad1/build/bin
 
+# mirror of llama-handoff (llama-swap config): unload llama-swap's resident
+# models BEFORE the standby starts, or cudaMalloc OOMs against their VRAM and
+# this unit drops to failed ~2 s after start. No-op when llama-swap is idle.
+# Script: ~/Projects/pi-stack/scripts/llama-standby-guard.sh → ~/.local/bin
+ExecStartPre=/home/akram/.local/bin/llama-standby-guard
+
 ExecStart=/home/akram/.config/llama.cpp-0b1bad1/build/bin/llama-server \
     --port 5804 \
     -m /home/akram/models/Qwen/Qwen3.8-27B-UD-Q4_K_XL.gguf \

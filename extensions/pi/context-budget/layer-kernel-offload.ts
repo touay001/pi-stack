@@ -426,7 +426,14 @@ export function ledgerPathForSession(sessionId: string): string {
     return pathModule.join(OFFLOAD_DIR, `${safeSessionKey(sessionId)}.jsonl`);
 }
 
-interface LedgerSnapshot { mtimeMs: number; size: number; ids: Set<string>; entries: Array<Record<string, unknown>> }
+interface LedgerSnapshot {
+    mtimeMs: number;
+    size: number;
+    ids: Set<string>;
+    entries: Array<Record<string, unknown>>;
+    /** Lazily built search haystacks, 1:1 with `entries` (term-search cache — see searchSessionLedger). */
+    haystacks?: string[];
+}
 const ledgerCache = new Map<string, LedgerSnapshot>();
 const EMPTY_LEDGER: LedgerSnapshot = { mtimeMs: -1, size: 0, ids: new Set(), entries: [] };
 
@@ -527,6 +534,90 @@ export function invalidateLedgerCache(sessionId: string): void {
 export function ledgerStats(sessionId: string): { rows: number; bytes: number } {
     const snap = loadLedger(ledgerPathForSession(sessionId));
     return { rows: snap.entries.length, bytes: snap.size };
+}
+
+// ── Ledger search (budget.recall query path) ────────────────────────────
+// History: this was a whole-phrase substring match, which made natural
+// multi-keyword queries ("tray compactRepresentation rollback v0.9.2")
+// return "no match" even when every individual term was present in hundreds
+// of archived rows — the model phrases recall like a search engine, not
+// like grep. Terms are now matched individually (case-insensitive substring,
+// so exact ids and blockIds still hit); a query where EVERY term must match
+// runs first, and only when that yields nothing (and the query had more than
+// one term) does it loosen to ANY-term matches ranked by term-hit count.
+
+export type LedgerSearchMode = "and" | "or" | "empty";
+
+export interface LedgerSearchResult {
+    /** Matching entries. "and"/"empty": ledger (chronological) order. "or": ranked by term-hit count, ties chronological. */
+    matches: Array<Record<string, unknown>>;
+    mode: LedgerSearchMode;
+}
+
+/** Concatenate an entry's searchable fields — id, role, blockId, text (janitor digests) and content — lowercased once per search. */
+function entrySearchHaystack(e: Record<string, unknown>): string {
+    let content: string;
+    if (typeof e.content === "string") content = e.content;
+    else {
+        try { content = JSON.stringify(e.content ?? ""); } catch { content = ""; }
+    }
+    const text = typeof e.text === "string" ? e.text : "";
+    return `${e.id ?? ""} ${e.role ?? ""} ${e.blockId ?? ""} ${text} ${content}`.toLowerCase();
+}
+
+/** Query → individual lowercase terms; empty array for blank/whitespace queries. */
+function tokenizeQuery(rawQuery: string): string[] {
+    return String(rawQuery ?? "").toLowerCase().split(/\s+/).filter((t) => t.length > 0);
+}
+
+/** Score prebuilt haystacks against terms — shared by the pure and snapshot-cached search entry points. */
+function scoreLedgerHaystacks(
+    entries: ReadonlyArray<Record<string, unknown>>,
+    hay: ReadonlyArray<string>,
+    terms: string[],
+): LedgerSearchResult {
+    const hitCount = (h: string): number => {
+        let n = 0;
+        for (const t of terms) if (h.includes(t)) n++;
+        return n;
+    };
+
+    const scored = entries.map((e, i) => ({ e, n: hitCount(hay[i]) }));
+    const andMatches = scored.filter((s) => s.n === terms.length).map((s) => s.e);
+    if (andMatches.length > 0 || terms.length === 1) {
+        return { matches: andMatches, mode: "and" }; // single-term queries are plain substring — the OR pass would return the same set
+    }
+
+    // Loosened pass: any-term matches, most term hits first, ties chronological.
+    const orMatches = scored.filter((s) => s.n > 0).sort((a, b) => b.n - a.n).map((s) => s.e);
+    return { matches: orMatches, mode: "or" };
+}
+
+/** Term-tokenized ledger search over a caller-supplied entry array (pure — haystacks rebuilt per call). */
+export function searchLedgerEntries(
+    entries: ReadonlyArray<Record<string, unknown>>,
+    rawQuery: string,
+): LedgerSearchResult {
+    const terms = tokenizeQuery(rawQuery);
+    if (terms.length === 0) return { matches: [], mode: "empty" };
+    return scoreLedgerHaystacks(entries, entries.map(entrySearchHaystack), terms);
+}
+
+/**
+ * Term-tokenized search over a session's ledger, with haystack memoization:
+ * the O(archive) stringify of every entry's content runs ONCE per ledger
+ * snapshot (file change), not once per budget.recall query. Rides the same
+ * mtime+size invalidation as the ledger read cache, so appends always
+ * trigger a rebuild — a cached haystack set can never serve stale results.
+ * Semantics identical to searchLedgerEntries (see the block comment above).
+ */
+export function searchSessionLedger(sessionId: string, rawQuery: string): LedgerSearchResult {
+    const terms = tokenizeQuery(rawQuery);
+    if (terms.length === 0) return { matches: [], mode: "empty" };
+    const snap = loadLedger(ledgerPathForSession(sessionId));
+    if (snap.entries.length === 0) return { matches: [], mode: "and" };
+    if (!snap.haystacks) snap.haystacks = snap.entries.map(entrySearchHaystack);
+    return scoreLedgerHaystacks(snap.entries, snap.haystacks, terms);
 }
 
 // ── Incremental kernel-sync planning ────────────────────────────────────

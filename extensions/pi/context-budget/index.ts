@@ -8,6 +8,7 @@ import {
 	UNTRACKED_MSG,
 	safeSessionKey,
 	readLedgerEntries,
+	searchSessionLedger,
 	estimateMessageTokens,
 	markRecalled,
 	markRecallCopy,
@@ -31,6 +32,7 @@ import { getSharedSidecarClient, type SidecarClient, type RestoreReport } from "
 import { extractManifestGist } from "./manifest-gist.js";
 import { ANTI_LOOP_DEFAULTS, MitigationThrottle, type ThrottleVerdict } from "./mitigation-throttle.js";
 import { planResumeWindow, shouldSnapshot } from "./session-resume.js";
+import { runStartupGuard } from "./startup-guard.js";
 
 import { existsSync } from "node:fs";
 import * as path from "path";
@@ -154,6 +156,10 @@ observability.setMaxLogEntries(cfg.observability.maxLogEntries);
 observability.setStateTransitionLogging(cfg.observability.logStateTransitions);
 	observability.setLayerActivationLogging(cfg.observability.logLayerActivations);
 setAccessLedgerCap(cfg.memoryPruning.maxTrackedAccesses);
+
+// Boot-time check for the two SILENT failure modes (missing SYSTEM.md, pi
+// compaction not disabled) — warnings only, never blocks (startup-guard.ts).
+runStartupGuard();
 
 // Anti-loop guard state for Layer-4 launches, keyed by session id (one throttle per
 // session so concurrent sessions can't starve each other's offload waves).
@@ -1000,7 +1006,7 @@ export default function contextBudget(pi: PiExtensionApi): void {
 		parameters: {
 			type: "object",
 			properties: {
-				query: { type: "string", description: "Case-insensitive substring matched against entry ids, roles, and content" },
+				query: { type: "string", description: "Search terms matched individually (case-insensitive substring) against entry ids, roles, blockIds and content. Entries containing ALL terms are returned; if none do, entries matching ANY term are shown (most term hits first)" },
 				id: { type: "string", description: "Exact ledger entry id (e.g. toolResult-1787465967929) — takes precedence over query" },
 				limit: { type: "number", description: "Max entries to return, 1–10 (default 3; most recent matches first). Each entry body is capped at ~4k chars and the full response stays within a ~12k-char budget." },
 			},
@@ -1020,16 +1026,24 @@ export default function contextBudget(pi: PiExtensionApi): void {
 			const TOTAL_CAP = 12000;
 
 			let matches;
+			let searchNote = "";
 			if (params.id) {
 				const exact = entries.filter((e) => e.id === params.id);
 				matches = exact;
 			} else if (params.query) {
-				const q = String(params.query).toLowerCase();
-				const all = entries.filter((e) =>
-					// blockId searchable — "everything from that merge-block" queries
-					`${e.id} ${e.role} ${e.blockId ?? ""} ${JSON.stringify(e.content ?? "")}`.toLowerCase().includes(q),
-				);
-				matches = all.slice(-limit); // most recent matches, kept chronological
+				// Term-tokenized search (searchSessionLedger): every whitespace-separated
+				// term must appear in the entry; a multi-term query matching nothing whole
+				// falls back to ANY-term matches. The old whole-phrase substring match made
+				// natural multi-keyword queries ("tray compactRepresentation rollback")
+				// return false "no match" against ledgers full of the individual terms.
+				// Session-keyed variant memoizes the haystacks on the ledger snapshot —
+				// the O(archive) stringify runs once per append, not per query.
+				const found = searchSessionLedger(sessionId, String(params.query));
+				matches = found.mode === "or"
+					? found.matches.slice(0, limit) // relevance-ordered — most term hits first
+					: found.matches.slice(-limit); // chronological — most recent matches
+				if (found.mode === "or") searchNote = ` — no entry matched ALL terms; showing ANY-term matches (most term hits first)`;
+				else if (found.mode === "empty") searchNote = " — query had no searchable terms";
 			} else {
 				matches = entries.slice(-limit); // no filter → newest entries as a friendly default
 			}
@@ -1039,7 +1053,7 @@ export default function contextBudget(pi: PiExtensionApi): void {
 					content: [{
 						type: "text",
 						text: `No offloaded entries matched ${params.id ? `id "${params.id}"` : `query "${params.query}"`}. ` +
-							`The ledger holds ${entries.length} entries — try a different substring, or check the Living Manifest table for ids.`,
+							`The ledger holds ${entries.length} entries — try a single distinctive term (terms are matched individually, not as a phrase), or check the Living Manifest table for ids.`,
 					}],
 				};
 			}
@@ -1067,7 +1081,7 @@ export default function contextBudget(pi: PiExtensionApi): void {
 				return depth > 0; // inside an unclosed thinking block = unsafe to slice
 			};
 
-			const parts = [`Recalled ${matches.length} of ${entries.length} ledger entries${params.query ? ` (query: "${params.query}")` : ""}${alreadyInContext.length > 0 ? ` — ${alreadyInContext.length} already in context (pointers only)` : ""}:`];
+			const parts = [`Recalled ${matches.length} of ${entries.length} ledger entries${params.query ? ` (query: "${params.query}"${searchNote})` : ""}${alreadyInContext.length > 0 ? ` — ${alreadyInContext.length} already in context (pointers only)` : ""}:`];
 			if (alreadyInContext.length > 0) {
 				parts.push(`\nℹ️ Already in context (recalled within the last ${Math.round(RECALL_COPY_TTL_MS / 60_000)} min) — refer to the earlier budget.recall result above instead of re-fetching:`);
 				for (const e of alreadyInContext) parts.push(`- ${e.id} (${e.role})`);

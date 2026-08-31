@@ -218,7 +218,14 @@ export const DEFAULT_CONFIG: ContextBudgetConfig = {
 		model: "bge-small-en-v1.5",
 		similarityCap: 0.90,
 		batchSize: 4,
-		maxEntryChars: 2000,
+		// 1000 chars ≈ ≤500 tokens even for dense content. llama.cpp clamps
+		// bge-small to its 512-token train context regardless of --ctx-size, and
+		// llama-server rejects (HTTP 4xx) any embeddings request holding a single
+		// input longer than that. At 2000 chars (~635-token clips) EVERY real
+		// batch failed — Layer 4d never completed a single embedding run.
+		// (llama-embed.service also runs --batch-size 1024 so the physical batch
+		// no longer rejects the same inputs with a 500.)
+		maxEntryChars: 1000,
 		timeoutMs: 30_000,
 		failBackoffMs: 15 * 60_000,
 	},

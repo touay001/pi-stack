@@ -63,36 +63,68 @@ export function vecStorePathForSession(sessionId: string): string {
 
 /** Raw read, no model check. Absent/corrupt → null. */
 function readStoreFile(sessionId: string): VecStore | null {
-	try {
-		const parsed = JSON.parse(fs.readFileSync(vecStorePathForSession(sessionId), "utf8")) as VecStore;
-		if (parsed && typeof parsed === "object" && typeof parsed.vecs === "object" && typeof parsed.dups === "object") {
-			return parsed;
-		}
-	} catch { /* absent or corrupt — treat as none */ }
-	return null;
+    try {
+        const parsed = JSON.parse(fs.readFileSync(vecStorePathForSession(sessionId), "utf8")) as VecStore;
+        if (parsed && typeof parsed === "object" && typeof parsed.vecs === "object" && typeof parsed.dups === "object") {
+            return parsed;
+        }
+    } catch { /* absent or corrupt — treat as none */ }
+    return null;
 }
 
-/** Classification-path load: a store from a DIFFERENT embedding model resets (cosines across models are noise). */
+// ── Store read cache (hot-path guard) ────────────────────────────────────
+// readDupMap runs on EVERY LLM call (Living Manifest refresh) and the dedup
+// threshold gate runs per firing — both previously parsed the FULL vec store
+// (all 384-dim vectors; ~3 MB JSON projected at 1000 embedded entries) just
+// to glance at the tiny dups map. Same pattern as layer-kernel-offload's
+// ledger cache: one stat() gates reuse, a changed mtime+size rebuilds, and
+// saveStore drops the entry on write. Cached snapshots are shared READ-ONLY
+// objects — the embed pass clones before mutating (see maybeRunDeduper), so
+// a pass that fails mid-batch can never leak unsaved marks into readers.
+interface StoreSnapshot { mtimeMs: number; size: number; store: VecStore | null }
+const storeCache = new Map<string, StoreSnapshot>();
+
+/** Cached read of a session's vec store. Absent/corrupt → null. */
+function readStoreCached(sessionId: string): VecStore | null {
+    const file = vecStorePathForSession(sessionId);
+    let st: fs.Stats;
+    try {
+        st = fs.statSync(file); // throws ENOENT when absent — normal for never-deduped sessions
+    } catch {
+        storeCache.delete(file);
+        return null;
+    }
+    const cached = storeCache.get(file);
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached.store;
+    const parsed = readStoreFile(sessionId);
+    if (storeCache.size >= 16) storeCache.clear(); // crude eviction — sessions are few; a rebuild is one parse anyway
+    storeCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, store: parsed });
+    return parsed;
+}
+
+/** Classification-path load: a store from a DIFFERENT embedding model resets (cosines across models are noise).
+ *  The returned object is SHARED (cache-backed) — treat as read-only; the embed pass clones before mutating. */
 function loadStore(sessionId: string, model: string): VecStore {
-	const s = readStoreFile(sessionId);
-	return s && s.model === model ? s : { model, dim: 0, vecs: {}, dups: {} };
+    const s = readStoreCached(sessionId);
+    return s && s.model === model ? s : { model, dim: 0, vecs: {}, dups: {} };
 }
 
 function saveStore(sessionId: string, store: VecStore): void {
-	try {
-		if (!fs.existsSync(OFFLOAD_DIR)) fs.mkdirSync(OFFLOAD_DIR, { recursive: true });
-		const file = vecStorePathForSession(sessionId);
-		const tmp = `${file}.tmp${process.pid}`;
-		fs.writeFileSync(tmp, JSON.stringify(store), "utf8");
-		fs.renameSync(tmp, file); // atomic — readers never see a torn file
-	} catch (err) {
-		console.warn(`[dedup] vec store write failed: ${err instanceof Error ? err.message : String(err)}`);
-	}
+    try {
+        if (!fs.existsSync(OFFLOAD_DIR)) fs.mkdirSync(OFFLOAD_DIR, { recursive: true });
+        const file = vecStorePathForSession(sessionId);
+        const tmp = `${file}.tmp${process.pid}`;
+        fs.writeFileSync(tmp, JSON.stringify(store), "utf8");
+        fs.renameSync(tmp, file); // atomic — readers never see a torn file
+        storeCache.delete(file); // also guards same-mtime+size rewrites
+    } catch (err) {
+        console.warn(`[dedup] vec store write failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
 }
 
 /** Dup map for render-time consumers (manifest rows, recall notes, janitor filtering). Absent store → {}. */
 export function readDupMap(sessionId: string): Record<string, DupInfo> {
-	return readStoreFile(sessionId)?.dups ?? {};
+    return readStoreCached(sessionId)?.dups ?? {};
 }
 
 /** Cosine similarity; zero-magnitude vectors score 0 (never NaN). */
@@ -171,10 +203,15 @@ export async function maybeRunDeduper(sessionId: string, cfg: ContextBudgetConfi
 				if (Array.isArray(item.embedding)) byIndex.set(item.index ?? 0, item.embedding);
 			}
 
+			// Mutations go to a CLONE of the cached store — loadStore hands out
+			// the shared snapshot object (readDupMap / the threshold gate above),
+			// so this pass must never write into it directly.
+			const working = structuredClone(store);
+
 			// Canonicals = embedded entries that are not themselves dups.
 			// Chronological (ledger order) — the oldest occurrence owns the content.
 			const canonicalIds = entries
-				.filter((e) => { const id = String(e.id ?? ""); return id !== "" && store.vecs[id] !== undefined && store.dups[id] === undefined; })
+				.filter((e) => { const id = String(e.id ?? ""); return id !== "" && working.vecs[id] !== undefined && working.dups[id] === undefined; })
 				.map((e) => String(e.id));
 
 			const round4 = (v: number[]) => v.map((x) => (Number.isFinite(x) ? Math.round(x * 10000) / 10000 : 0));
@@ -183,19 +220,19 @@ export async function maybeRunDeduper(sessionId: string, cfg: ContextBudgetConfi
 				const id = String(batch[i].id ?? "");
 				const vec = round4(byIndex.get(i) ?? []);
 				if (id === "" || vec.length === 0) continue;
-				if (store.dim === 0) store.dim = vec.length;
+				if (working.dim === 0) working.dim = vec.length;
 
 				let dupOf: DupInfo | null = null;
 				for (const cid of canonicalIds) {
-					const cos = cosine(vec, store.vecs[cid]);
+					const cos = cosine(vec, working.vecs[cid]);
 					if (cos >= d.similarityCap) { dupOf = { of: cid, cos: Math.round(cos * 1000) / 1000 }; break; }
 				}
-				store.vecs[id] = vec;
-				if (dupOf) { store.dups[id] = dupOf; newDups++; }
+				working.vecs[id] = vec;
+				if (dupOf) { working.dups[id] = dupOf; newDups++; }
 				else canonicalIds.push(id); // fresh canonical for the rest of this batch
 			}
 
-			saveStore(sessionId, store);
+			saveStore(sessionId, working);
 			console.info(
 				`[dedup] embedded ${batch.length} ledger entries: ${newDups} near-dup(s), ${canonicalIds.length} canonical(s)` +
 				(uncovered.length > batch.length ? `; ${uncovered.length - batch.length} more next firing` : ""),

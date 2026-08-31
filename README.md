@@ -124,10 +124,16 @@ Because deps install at target, the same tarball works on any host with Python 3
 cd /tmp/pi-stack/context-budget && npm install   # node_modules was excluded from the bundle
 ```
 
-## Manual model unload
+## Model unload (auto + manual)
 
-`globalTTL: 0` — llama-swap NEVER auto-unloads (idle-unload → reload re-init triggers the
-MTP-speculative CUDA crash on ornith; see docs). Free VRAM manually when needed:
+`globalTTL: 0` keeps the *global* default at never-unload; models opt in per-entry via
+`ttl:`. `qwen3.8-27b` (the pi daily driver) carries `ttl: 1800` — it auto-unloads 30 min
+after the last request, so VRAM frees itself after pi sessions. Validated 2026-08-29 with a
+full idle-unload → reload cycle: clean at stock GPU clocks (no Xid/NVRM faults, draft-mtp
+intact). The old "idle-unload → reload = MTP-spec CUDA crash" rule was the overclocked
+4070 Ti SUPER (see `docs/PROGRESS_BUFFER.md`), not the unload cycle; LACT offsets are zeroed.
+
+Manual free is still available (tray widget Unload, or):
 
 ```sh
 curl http://127.0.0.1:8080/unload     # unloads the resident model

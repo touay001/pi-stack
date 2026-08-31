@@ -37,7 +37,7 @@
     "model": "bge-small-en-v1.5",
     "similarityCap": 0.9,
     "batchSize": 4,
-    "maxEntryChars": 2000,
+    "maxEntryChars": 1000,
     "timeoutMs": 30000,
     "failBackoffMs": 900000
   },

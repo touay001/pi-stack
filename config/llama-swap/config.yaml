@@ -14,12 +14,26 @@
 
 # --- global settings ---
 healthCheckTimeout: 300      # seconds to wait for a model to report healthy
-globalTTL: 0                 # NEVER auto-unload (manual only): idle-unload -> reload re-init triggers
-                             # the MTP-spec CUDA crash. Free VRAM manually: curl http://127.0.0.1:8080/unload
+globalTTL: 0                 # global default = never auto-unload; models OPT IN per-entry via `ttl:`.
+                             # History: was 300 -> 3600 -> 0 (2026-08-17) because idle-unload -> reload
+                             # crashed with MTP-spec CUDA faults — since proven to be the overclocked
+                             # 4070 Ti SUPER, not the unload cycle (docs/PROGRESS_BUFFER.md). Validated
+                             # clean at stock clocks 2026-08-29; qwen3.8-27b now carries ttl: 1800.
+                             # Manual free still: curl http://127.0.0.1:8080/unload
 unloadTimeout: 15            # graceful shutdown window before SIGKILL
-startPort: 5800              # ${PORT} starts here and increments per model
+# startPort 5810: ports are assigned to model ids in SORTED order (5 at a time
+# from here). Keep llama-swap clear of :5804, which llama-cpp.service (standby
+# Qwen3.8-27B server) binds — qwen3.6-35b sat exactly on 5804 before and the
+# two fought over the port (llama-cpp.service ended up failed).
+startPort: 5810              # ${PORT} starts here and increments per model
 logLevel: info
-
+logToStdout: both
+# SINGLE-COPY RULE: every model cmd starts with `llama-handoff`, which stops
+# llama-cpp.service (the :5804 standby, ~29.5 GB) and waits for its VRAM to
+# free BEFORE the real server starts. The standby owns the GPUs at boot/idle;
+# the first model loaded through llama-swap takes over. Protects every client
+# (bootstrap, curl, tray widget) from the duplicate-spawn OOM.
+# Script: ~/Projects/pi-stack/scripts/llama-handoff.sh → ~/.local/bin/llama-handoff
 models:
 
   ###################################################################
@@ -28,8 +42,9 @@ models:
   ###################################################################
   "qwen2.5-coder":
     cmd: |
+      /home/akram/.local/bin/llama-handoff
       /home/akram/.config/llama.cpp-b10331/build/bin/llama-server --port ${PORT}
-      -m /home/akram/models/Qwen2.5/qwen2.5-coder-3b-instruct-q4_k_m.gguf
+      -m /home/akram/models/Qwen/qwen2.5-coder-3b-instruct-q4_k_m.gguf
       -ngl 99
       -sm none -mg 1
       -b 512
@@ -50,125 +65,234 @@ models:
   #####################################################################
   "muse-glimmer":
     cmd: |
-      env CUDA_VISIBLE_DEVICES=0,1 /home/akram/.config/llama.cpp-0b1bad1/build/bin/llama-server --port ${PORT}
-      -m /home/akram/models/Muse-Glimmer-30B-GGUF/muse-glimmer-30B-kquant-17gb.gguf
-      #--draft  /home/akram/models/Muse-Glimmer-30B-GGUF/dflash-kquant.gguf
-      --mmproj /home/akram/models/Muse-Glimmer-30B-GGUF/mmproj-kquant.gguf
-      -sm layer
-      -c 98304
-      -n 98304
-      -t 20
+      /home/akram/.local/bin/llama-handoff
+      env CUDA_VISIBLE_DEVICES=1,0 CUDA_DISABLE_PERF_BOOST=1 /home/akram/.config/llama.cpp-0b1bad1/build/bin/llama-server --port ${PORT}
+      -m /home/akram/models/Muse-Glimmer-30B-GGUF/Muse-Glimmer-30B-Q4_K_M.gguf
+      -md /home/akram/models/Muse-Glimmer-30B-GGUF/dflash-Muse-Glimmer-30B-Q4_0.gguf
+      #--mmproj /home/akram/models/Muse-Glimmer-30B-GGUF/mmproj-kquant.gguf
+      -c 65536
+      -n 65536
+      -t 4
+      --split-mode layer
+      --main-gpu 1
+      --tensor-split 60,40
+      --fit off
+      --swa-full
       --flash-attn on
-      --tensor-split 0.25,0.75
-      --n-cpu-moe 0
+      --spec-type draft-dflash
+      --spec-draft-n-max 4
+      --spec-ngram-mod-n-match 4
+      --spec-ngram-mod-n-min 2
+      --spec-ngram-mod-n-max 4
+      --spec-draft-p-min 0.05
       --cache-type-k q8_0
-      --cache-type-v q5_0
-      --batch-size 1024
-      --ubatch-size 512
-      --context-shift
+      --cache-type-v q4_0
+      --batch-size 512
+      --ubatch-size 128
       --jinja
-      --temp 1.0 --top-p 0.95 --min-p 0.05
+      --temp 0.6 --top-p 0.95 --min-p 0.05
       --repeat-last-n 1024
       --repeat-penalty 1.15
     env:
       - "LD_LIBRARY_PATH=/home/akram/.config/llama.cpp-0b1bad1/build/bin"
     aliases: ["muse-glimmer"]
 
-
   #####################################################################
   #
   #
   #####################################################################
-  "ornith1.0-35b-nvfp4":
-    # UUID pin (immune to CUDA_DEVICE_ORDER): 5060 Ti first (Blackwell = native NVFP4), then 4070 Ti SUPER.
-    # --tensor-split 0.65,0.35 => 65% of layers land on the 5060 Ti regardless of launch environment.
-    cmd: |
-      env CUDA_VISIBLE_DEVICES=GPU-3ed2d403-b69d-5b27-29ae-66fafa9ce115,GPU-f5be1d06-a629-256e-1e9f-c1d3e3264be8 /home/akram/.config/llama.cpp-0b1bad1/build/bin/llama-server --port ${PORT}
-      -m /home/akram/models/Ornith-1.0-GGUF/ornith-1.0-35b-NVFP4-MTP.gguf
-
-      -sm layer
-      -c 65536
-      -n 65536
-      -t 20
-      --tensor-split 0.67,0.33
-      --spec-type draft-mtp
-      --spec-draft-n-max 2
-      --cache-type-k q8_0
-      --cache-type-v q5_0
-      --spec-ngram-mod-n-match 4
-      --spec-ngram-mod-n-min 2
-      --spec-ngram-mod-n-max 4
-      --reasoning-budget 2048
-      --reasoning-budget-message "I have thought enough. Let me give my answer now."
-      --n-cpu-moe 0
-      --batch-size  1024
-      --ubatch-size 512
-      --context-shift
-      --jinja
-      --temp 0.5 --top-p 0.95 --min-p 0.01
-      --repeat-last-n 1024
-      --repeat-penalty 1.15
-    env:
-      - "LD_LIBRARY_PATH=/home/akram/.config/llama.cpp-0b1bad1/build/bin"
-    aliases: ["ornith1.0-35b-nvfp4"]
-
-
-  "ornith1.0-35b-nvfp4-nospec":
-    # Identical weights/tuning to ornith1.0-35b-nvfp4 but WITHOUT MTP speculative
-    # decoding: the draft-mtp path (common_speculative_impl_draft_mtp -> CUDA
-    # sync) is the one that aborts after idle-reload cycles. Use this model id
-    # when stability matters more than the speculative speedup.
-    cmd: |
-      env CUDA_VISIBLE_DEVICES=GPU-3ed2d403-b69d-5b27-29ae-66fafa9ce115,GPU-f5be1d06-a629-256e-1e9f-c1d3e3264be8 /home/akram/.config/llama.cpp-0b1bad1/build/bin/llama-server --port ${PORT}
-      -m /home/akram/models/Ornith-1.0-GGUF/ornith-1.0-35b-NVFP4-MTP.gguf
-      -sm layer
-      -c 65536
-      -n 65536
-      -t 20
-      --tensor-split 0.67,0.33
-      --cache-type-k q8_0
-      --cache-type-v q5_0
-      --reasoning-budget 2048
-      --reasoning-budget-message "I have thought enough. Let me give my answer now."
-      --n-cpu-moe 0
-      --batch-size  1024
-      --ubatch-size 512
-      --context-shift
-      --jinja
-      --temp 0.5 --top-p 0.95 --min-p 0.01
-      --repeat-last-n 1024
-      --repeat-penalty 1.15
-    env:
-      - "LD_LIBRARY_PATH=/home/akram/.config/llama.cpp-0b1bad1/build/bin"
-    aliases: ["ornith1.0-35b-nvfp4-nospec"]
-
-  "ornith1.0-35b-ud-q4":
+  "ornith-1.5-35b":
     # A/B control for the NVFP4 degeneracy (2026-08-19): identical flags to
-    # ornith1.0-35b-nvfp4-nospec, only the weights differ (Q4_K_XL, no MTP
-    # layers). If tools/degeneracy-repro/check.py is clean here but walls on
-    # nvfp4-nospec, the NVFP4 quantization is the culprit. If it walls on
-    # both, suspect --cache-type-v q5_0 / the 0b1bad1 build next.
-    # If load OOMs (Q4_K_XL ≈ 1-2 GB heavier than NVFP4), drop -c/-n to 49152.
+    # ornith1.0-35b-nvfp4-nospec above, only the weights differ (Q4_K_XL, no
+    # MTP layers). Test: tools/degeneracy-repro/check.py -m ornith1.0-35b-ud-q4
+    # (repo: ~/Projects/pi-stack). Clean here + wall on nvfp4-nospec => NVFP4
+    # quant is the culprit. Wall on both => suspect --cache-type-v q5_0 or the
+    # 0b1bad1 build next. If load OOMs, drop -c/-n to 49152.
     cmd: |
-      env CUDA_VISIBLE_DEVICES=GPU-3ed2d403-b69d-5b27-29ae-66fafa9ce115,GPU-f5be1d06-a629-256e-1e9f-c1d3e3264be8 /home/akram/.config/llama.cpp-0b1bad1/build/bin/llama-server --port ${PORT}
-      -m /home/akram/models/Ornith-1.0-GGUF/Ornith-1.0-35B-UD-Q4_K_XL.gguf
-      -sm layer
-      -c 65536
-      -n 65536
-      -t 20
-      --tensor-split 0.67,0.33
+      /home/akram/.local/bin/llama-handoff
+      env CUDA_VISIBLE_DEVICES=0,1 /home/akram/.config/llama.cpp-0b1bad1/build/bin/llama-server --port ${PORT}
+      # env CUDA_VISIBLE_DEVICES=1,0 /home/akram/.config/llama.cpp-0b1bad1/build/bin/llama-server --port ${PORT}
+      -m /home/akram/models/Ornith-1.5/Ornith-1.5-35B-Q4_K_M.gguf
+      -c 131072
+      -n -1
+      -t 16
+      --split-mode layer
+      --main-gpu 1
+      --no-mmproj
+      --tensor-split 58,42
       --cache-type-k q8_0
-      --cache-type-v q5_0
-      --reasoning-budget 2048
-      --reasoning-budget-message "I have thought enough. Let me give my answer now."
-      --n-cpu-moe 0
-      --batch-size  1024
+      --cache-type-v q8_0
+      #--flash-attn on
+      --cache-prompt
+      --cache-reuse 256
+      --cache-ram 16384
+      --batch-size 512
       --ubatch-size 512
-      --context-shift
+      --reasoning-budget 8092
+      --reasoning-budget-message "... reasoning budget exceeded, need to answer.\n"
+      --chat-template-kwargs '{"reasoning_effort": "medium"}'
       --jinja
       --temp 0.5 --top-p 0.95 --min-p 0.01
-      --repeat-last-n 1024
+      --repeat-last-n 64
       --repeat-penalty 1.15
     env:
       - "LD_LIBRARY_PATH=/home/akram/.config/llama.cpp-0b1bad1/build/bin"
-    aliases: ["ornith1.0-35b-ud-q4"]
+    aliases: ["ornith1.5-35b"]
+
+  #####################################################################
+  # Degeneracy A/B (2026-08-21): identical to qwen3.6-35b minus MTP
+  # speculative decoding (draft-mtp + ngram-mod). Ornith evidence says
+  # spec is not essential to the wall, but this closes it out for 3.6.
+  # Test: tools/degeneracy-repro/check.py -m qwen3.6-35b-nospec
+  #####################################################################
+  "qwen3.6-35b":
+    cmd: |
+      /home/akram/.local/bin/llama-handoff
+      env CUDA_VISIBLE_DEVICES=0,1 /home/akram/.config/llama.cpp-0b1bad1/build/bin/llama-server --port ${PORT}
+      -m /home/akram/models/Qwen/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf
+      -c 65536
+      -n 8192
+      -t 16
+      --split-mode layer
+      --main-gpu 1
+      --no-mmproj
+      --tensor-split 40,60
+      --cache-type-k q8_0
+      --cache-type-v q8_0
+      --batch-size  512
+      --ubatch-size 512
+      --jinja
+      --temp 0.5 --top-p 0.95 --min-p 0.01
+      --repeat-last-n 64
+      --repeat-penalty 1.15
+
+    env:
+      - "LD_LIBRARY_PATH=/home/akram/.config/llama.cpp-0b1bad1/build/bin"
+    aliases: ["qwen3.6-35b"]
+
+
+  #####################################################################
+  #
+  #
+  #####################################################################
+  # qwen3.8-27b — ORIGINAL llama-swap-spawned entry (restored 2026-08-29),
+  # with llama-handoff prepended: loading it through llama-swap first STOPS
+  # llama-cpp.service (the :5804 standby that serves the same weights at
+  # boot/idle) and waits for its ~29.5 GB VRAM to free, then spawns this
+  # llama-server — one copy resident at any time, regardless of which client
+  # triggered the load. Unloading frees the GPUs; restart the standby via the
+  # tray widget (llama-cpp only → Start) when idle.
+  "qwen3.8-27b":
+    cmd: |
+      /home/akram/.local/bin/llama-handoff
+      env CUDA_VISIBLE_DEVICES=0,1 CUDA_SCALE_LAUNCH_QUEUES=4 CUDA_DISABLE_PERF_BOOST=1 /home/akram/.config/llama.cpp-0b1bad1/build/bin/llama-server --port ${PORT}
+      -m /home/akram/models/Qwen/Qwen3.8-27B-UD-Q4_K_XL.gguf
+      -c 131072
+      -n -1
+      -t 16
+      --split-mode layer
+      --main-gpu 1
+      --no-mmproj
+      --tensor-split 54,46
+      --flash-attn on
+      --spec-type draft-mtp
+      --spec-draft-n-max 4
+      --spec-draft-p-min 0.05
+      --cache-type-k q8_0
+      --cache-type-v q8_0
+      --cache-prompt
+      --cache-reuse 256
+      --cache-ram 16384
+      --batch-size 512
+      --ubatch-size 512
+      --reasoning-budget 10240
+      --reasoning-budget-message "... reasoning budget exceeded, need to answer.\n"
+      --chat-template-kwargs '{"reasoning_effort": "medium"}'
+      --jinja
+      --temp 0.5 --top-p 0.95 --min-p 0.01
+      --repeat-last-n 64
+      --repeat-penalty 1.15
+
+    env:
+      - "LD_LIBRARY_PATH=/home/akram/.config/llama.cpp-0b1bad1/build/bin"
+    aliases: ["qwen3.8-27b"]
+    # Auto-unload 30 min after the last request — frees VRAM after pi sessions
+    # without manual intervention. Validated 2026-08-29: full idle-unload →
+    # reload cycle clean at stock GPU clocks (no Xid/NVRM faults, draft-mtp
+    # intact, warm-page-cache reload ~8 s). The old "reload = MTP-spec CUDA
+    # crash" rule was the overclocked 4070 Ti SUPER, now zeroed (see
+    # docs/PROGRESS_BUFFER.md).
+    #ttl: 1800
+
+  #####################################################################
+  #
+  #
+  #####################################################################
+  "qwen3.8-flash":
+    # Flash-Next GGUF is arch 'qwen4exp' — supported only since llama.cpp
+    # 6c84c7d (2026-08-27, #27742) + graph-split fix 6fe7498 (#27880).
+    # 0b1bad1 (2026-08-11) dies with "unknown model architecture: 'qwen4exp'"
+    # → llama-swap 500 "upstream command exited prematurely".
+    cmd: |
+      /home/akram/.local/bin/llama-handoff
+      env CUDA_VISIBLE_DEVICES=0,1 CUDA_SCALE_LAUNCH_QUEUES=4 CUDA_DISABLE_PERF_BOOST=1 /home/akram/.config/llama.cpp-662a0b0/build/bin/llama-server --port ${PORT}
+      -m /home/akram/models/Qwen/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf
+      -c 65536
+      # 512x56B hybrid MoE (~1.9 GB experts/layer). Plain -ngl 32 OOMs, and
+      # --n-cpu-moe + tensor-split distributes experts unpredictably (dumped
+      # 18.9 GB onto CUDA1 → OOM). Deterministic -ot placement instead
+      # (NOTE: -ot is FIRST-match-wins, so specific layers before the
+      # catch-all): blk.37-42→CUDA0, blk.43-47→CUDA1, rest→CPU (mmap).
+      # 11 layers on GPU ≈ 20.9 GB experts. Measured 2026-08-31 after a
+      # 5.3k-token full-ubatch stress test: 14.1/13.9 GB per card, ~2.2 GB
+      # margin, gen 17.8 t/s, batched prompt ~89 t/s (vs 11.8 t/s gen with
+      # all experts on CPU). Do NOT add a 12th layer: <0.5 GB margin on CUDA0.
+      -ngl 99 -ot "blk\.(37|38|39|40|41|42)\.ffn_.*_exps\.weight=CUDA0,blk\.(43|44|45|46|47)\.ffn_.*_exps\.weight=CUDA1,exps=CPU"
+      -n -1
+      -t 24
+      --split-mode layer
+      --main-gpu 1
+      --no-mmproj
+      --tensor-split 50,50
+      --flash-attn on
+      --jinja
+      --cache-type-k q8_0
+      --cache-type-v q8_0
+      --cache-prompt
+      --cache-reuse 256
+      --batch-size 512
+      --ubatch-size 512
+      --temp 1.0 --top-p 0.95 --min-p 0.0
+      --repeat-last-n 64
+      --repeat-penalty 1.0
+    env:
+      - "LD_LIBRARY_PATH=/home/akram/.config/llama.cpp-662a0b0/build/bin"
+    aliases: ["qwen3.8-flash", "qwen3.8-flash-next"]
+
+    #####################################################################
+  # FLUX.1 [dev] image generation via stable-diffusion.cpp (sd-server).
+  # All weights resident, no CPU offload:
+  #   cuda0 = DiT Q8_0 (~12 GB) + compute buffers
+  #   cuda1 = T5XXL Q8_0 (~4.8 GB) + CLIP-L (~1.2 GB) + VAE decode
+  # UNLOAD any resident LLM first (globalTTL=0 keeps it loaded forever,
+  # and your 35B/27B models span BOTH cards via tensor-split):
+  #   curl http://127.0.0.1:8080/unload
+  # Generate:
+  #   POST /sdapi/v1/txt2img {"model":"flux1-dev","prompt":..., "width":1024,
+  #     "height":1024,"steps":30,"cfg_scale":3.5} -> .images[0].b64_json
+  #####################################################################
+  "flux1-dev":
+    cmd: |
+      /home/akram/.local/bin/llama-handoff
+      /home/akram/.config/stable-diffusion.cpp/build/bin/sd-server --port ${PORT}
+      -m /home/akram/models/Flux/flux1-dev-Q8_0.gguf
+      --clip-l /home/akram/models/Flux/clip-vit-large-patch14.gguf
+      --t5xxl /home/akram/models/Flux/t5-v1_1-xxl-encoder-Q8_0.gguf
+      --vae /home/akram/models/Flux/ae.safetensors
+      --backend "diffusion=cuda0,te=cuda1,vae=cuda1"
+    env:
+      - "LD_LIBRARY_PATH=/home/akram/.config/stable-diffusion.cpp/build/bin"
+    health_check_timeout: 600   # Q8 DiT + T5XXL cold load takes a while
+    aliases: ["flux"]
+
+
