@@ -16,9 +16,6 @@ __pycache__/
 *.kate-swp
 node_modules/
 
-# exception: the parked footer version is part of the stack's history
-!extensions/pi/tok-per-sec.footer-version.ts.bak
-
 # agent state (never part of the stack)
 sessions/
 *.jsonl

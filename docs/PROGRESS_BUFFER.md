@@ -349,8 +349,9 @@ prime port section for the daemon constraints that force this channel).
 
 Verified: mock render tests (segment order/content, status-bracket omission, no-branch
 case, narrow-width cut, both mode selections, RAW_THEME bands) + clean pi print-mode load.
-An earlier plain single-line layout and its history live in
-`tok-per-sec.footer-version.ts.bak` (not auto-loaded).
+An earlier plain single-line layout and its history live in git history
+(the parked `.bak` copy was swept in the 2026-08-29 debris pass; recover via
+`git log --diff-filter=D -- '*footer-version*'`).
 
 
 ## Ported to prime-agent (2026-08-16)
@@ -644,3 +645,33 @@ Tools added today: tools/degeneracy-repro/wall-probe.py (minimal trigger sentenc
 tools/degeneracy-repro/stress-probe.py (multi-turn ~15k-token code-context workload).
 Also noted: pi-reconnect-bridge.service is a dead crash-looping leftover (wants port 8080,
 held by llama-swap; restart counter 1100+) — pure log noise, candidate for disabling.
+
+---
+
+# Update: VRAM pin after pi — per-model TTL restored; reload crash class absent at stock clocks (2026-08-29)
+
+Symptom: every pi run left qwen3.8-27b resident forever (`globalTTL: 0`), ~27 GiB pinned
+across both GPUs until manual unload.
+
+Root cause of the TTL disable, revisited: the 2026-08-17 "idle-unload → reload re-init =
+MTP-spec CUDA crash" that drove globalTTL 300 → 3600 → 0 does NOT reproduce at stock GPU
+clocks. The 4070 Ti SUPER's LACT offsets were zeroed 2026-08-21 (config mtime) — since
+then no Xid hard faults in the kernel journal (only the soft NVRM PM-codepath asserts,
+last 2026-08-29 16:25). Controlled cycle today at stock clocks: load (warm page cache
+~8 s) → 60 s idle-unload (VRAM fully released) → reload → clean generation, draft
+acceptance 0.667 / mean len 3.67, ZERO Xid/NVRM across the window. Consistent with the
+08-21 unified rule (OC'd card was the cause; config knobs modulate timing).
+
+Fix: llama-swap v240 per-model `ttl:` (schema-supported; hot-reload applies it to
+resident instances — `/running` shows the live value). qwen3.8-27b now `ttl: 1800`
+(30 min idle); globalTTL stays 0 until other models pass the same validation. Widget
+control unchanged (manual unload still available).
+
+Hygiene: repo mirror `config/llama-swap/config.yaml` re-synced from live — it had drifted
+(missing qwen3.8-27b entry + all llama-handoff prefixes) and `install.sh --configs`
+restores from it, which would have regressed both the fix and pi's daily driver.
+`systemd/llama-cpp.service` mirror also re-synced (was missing llama-standby-guard).
+
+Open: extend per-model ttl to muse-glimmer / ornith variants once each passes the same
+cycle. If NVRM PM asserts keep appearing at stock clocks under load, the 4070 Ti SUPER
+becomes a driver/hardware suspect per the 08-21 note.

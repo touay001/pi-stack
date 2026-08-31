@@ -54,8 +54,9 @@ U+25CF colorizes reliably.
 ## History
 
 - **setFooter version** (merged full `↑↓ R W CH% $` stats into pi's real
-  footer) — preserved as `tok-per-sec.footer-version.ts.bak`. Works in plain
-  pi; useless in prime (see table above).
+  footer) — preserved in git history (the parked `.bak` copy was swept in the
+  2026-08-29 debris pass; recover via `git log --diff-filter=D -- '*footer-version*'`).
+  Works in plain pi; useless in prime (see table above).
 - **Prime-native rewrite** — source was lost in a bad save; recovered intact
   from jiti's compile cache (`/tmp/jiti/extensions-tok-per-sec.81500f74.mjs`),
   with two fixes: the `fmtTokens` top scale (typo divided by 1e9 → `G`;
