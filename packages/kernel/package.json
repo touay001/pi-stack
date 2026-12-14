@@ -1,0 +1,20 @@
+{
+  "name": "@pi-context/kernel",
+  "version": "0.1.0",
+  "description": "Python sidecar kernel for pi-stack: the `python` tool (index.ts) and the context-store hybrid-offload policy (kernel-context-store.ts). Runtime assets live with @pi-context/core's sidecar client.",
+  "type": "module",
+  "license": "SEE-LICENSE-IN-REPO-ROOT",
+  "pi": {
+    "extensions": [
+      "index.ts",
+      "kernel-context-store.ts"
+    ]
+  },
+  "dependencies": {
+    "@pi-context/core": "file:../core"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.8.0",
+    "@types/node": "^24.0.0"
+  }
+}

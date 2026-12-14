@@ -1,0 +1,12 @@
+# Python sidecar dependencies for the kernel extensions (python tool +
+# context-budget offload/snapshot store). Installed automatically on first
+# use into the XDG state dir ($XDG_STATE_HOME/pi-stack/venv, fallback
+# ~/.local/state/pi_stack/venv) by bootstrapVenv() in sidecar-client.ts.
+jupyter_client>=8.6
+ipykernel>=6.29
+dill>=0.3.7
+# DataFrame/parquet layer: sidecar.py degrades to dill-only snapshots
+# without pyarrow and the state e2e exercises pandas — the stack's
+# documented behavior assumes both (live-verified: pandas 3.0.5, pyarrow 25).
+pandas>=2.2
+pyarrow>=15

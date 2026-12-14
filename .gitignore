@@ -1,0 +1,35 @@
+# credentials — never commit (also: they live OUTSIDE this repo, in agent dirs)
+auth.json
+credentials.json
+*.pem
+*.key
+
+# python / kernel
+venv/
+__pycache__/
+*.pyc
+
+# runtime artifacts
+*.bak
+*.bak.*
+*.bak-*
+*.kate-swp
+node_modules/
+
+# agent state (never part of the stack)
+sessions/
+*.jsonl
+*.progress.json
+*.archive.jsonl
+# kernel sidecar AF_UNIX sockets, created in the CWD it runs from (so they land
+# in the repo root when a session works here). LIVE IPC endpoints — gitignore,
+# never delete as "debris": the running kernel talks through them.
+kernel-ipc-*
+
+# pi project-scope skills (machine-local symlinks into ~/.agents/skills;
+# manage with scripts/pi-skills.sh)
+.pi/skills/
+
+# machine-local generated config (models projection / install-time packages)
+config/pi/models.json
+config/pi/settings.json

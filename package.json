@@ -1,0 +1,27 @@
+{
+  "name": "@pi/extensions",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Aggregate pi extension manifest for the context-budget ecosystem (budget manager, persistent kernel, hybrid offload store, tok/s footer). Loaded by pi through its `pi.extensions` field; entries are resolved relative to this file.",
+  "pi": {
+    "extensions": [
+      "packages/pi-context/index.ts",
+      "packages/kernel/index.ts",
+      "packages/kernel/kernel-context-store.ts"
+    ]
+  },
+  "scripts": {
+    "typecheck": "node scripts/typecheck.mjs"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    }
+  },
+  "dependencies": {
+    "@pi-context/core": "file:packages/core"
+  }
+}

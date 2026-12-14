@@ -1,0 +1,17 @@
+# .skills — per-project skill selection, read at session start by project-skills.ts
+#
+#   @profile    expand a profile from ~/.config/pi_stack/skill-profiles.json
+#   name        one registry skill (~/.agents/skills) by exact name
+#   prefix-*    wildcard add
+#   !pattern    subtract from everything above (exact name or glob)
+#
+# Order matters; blank lines and # comments are ignored. Committed on purpose:
+# the file declares intent, the machine resolves it against its own registry.
+#
+# NOTE ON SYNTAX: only a bare name adds. A leading '#' is a COMMENT, not a
+# disabled toggle — `#prompt-master` selects nothing. To keep a skill off, omit
+# the line entirely (or subtract it with `!prompt-master`).
+#
+# This repo does not need find-skills declared — it stays global. The extension
+# here is the feature under development, so the project list stays minimal.
+prompt-master

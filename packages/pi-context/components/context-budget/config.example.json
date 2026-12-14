@@ -1,0 +1,96 @@
+{
+  "thresholds": {
+    "warning": 0.75,
+    "critical": 0.90,
+    "recoveryLine": 0.65,
+    "mitigationTarget": 0.45
+  },
+  "compression": {
+    "keepRecentMessages": 8,
+    "offloadBatchSize": 6,
+    "minCompressionCharThreshold": 200,
+    "offloadMinBlockTokens": 256,
+    "pinFirstUnits": 1,
+    "waveMinIntervalCalls": 4
+  },
+  "memoryPruning": {
+    "priorityThreshold": 0.35,
+    "recencyHalfLifeMinutes": 30,
+    "maxTrackedAccesses": 500
+  },
+  "toolTruncation": {
+    "minVictimTokens": 300,
+    "stubHeadChars": 800,
+    "stubTailChars": 400
+  },
+  "janitor": {
+    "enabled": false,
+    "batchSize": 12,
+    "maxEntryChars": 4000,
+    "maxPromptChars": 60000,
+    "maxTokens": 2500,
+    "timeoutMs": 90000,
+    "failBackoffMs": 900000
+  },
+  "dedup": {
+    "enabled": true,
+    "url": "",
+    "model": "bge-small-en-v1.5",
+    "similarityCap": 0.9,
+    "batchSize": 4,
+    "maxEntryChars": 1000,
+    "timeoutMs": 30000,
+    "failBackoffMs": 900000
+  },
+  "kernelSnapshots": {
+    "enabled": true,
+    "minGapMinutes": 10
+  },
+  "autoCompact": {
+    "enabled": false,
+    "cooldownMs": 600000,
+    "maxPerSession": 3
+  },
+  "thinkingInterceptor": {
+    "enabled": true,
+    "engine": "extractive",
+    "summarizerUrl": "",
+    "summarizerModel": "qwen2.5-coder-3b",
+    "rerankUrl": "",
+    "minThinkingChars": 1500,
+    "summaryBudgetChars": 800,
+    "maxAbstractiveChars": 12000,
+    "segmentMaxChars": 400,
+    "rerankMaxDocs": 48,
+    "keepHeadChars": 200,
+    "keepTailChars": 200,
+    "abstractiveTimeoutMs": 10000,
+    "rerankTimeoutMs": 8000,
+    "failBackoffMs": 300000,
+    "preserveInLedger": true
+  },
+  "relevance": {
+    "enabled": true,
+    "url": "",
+    "model": "bge-small-en-v1.5",
+    "focusUnits": 3,
+    "protectThreshold": 0.78,
+    "relevanceWeight": 0.65,
+    "ageWeight": 0.35,
+    "pierceRecentWindow": false,
+    "maxUnitChars": 1000,
+    "batchSize": 8,
+    "timeoutMs": 30000,
+    "failBackoffMs": 900000
+  },
+  "observability": {
+    "maxLogEntries": 200,
+    "logStateTransitions": true,
+    "logLayerActivations": true
+  },
+  "estimation": {
+    "safetyMarginPct": 0.05,
+    "tier2BufferMultiplier": 1.1
+  },
+  "modelOverrides": []
+}

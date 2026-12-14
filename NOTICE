@@ -1,0 +1,7 @@
+pi-stack
+Copyright 2026 Akram Toutounji
+
+This product includes design ideas borrowed from catlain/pi-context-manager
+(MIT License, Copyright (c) catlain) — specifically the payload recording /
+analysis feature set (README §14-15, docs/ARCHITECTURE.md §4.9-4.10). The
+adapted code in this repository is original to pi-stack.

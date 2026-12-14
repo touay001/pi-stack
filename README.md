@@ -1,0 +1,228 @@
+# pi-stack
+
+![pi-stack icon](assets/icon.png)
+
+**Self-hosted AI coding stack.** A pi coding agent + a llama-swap inference backend,
+extended into a reliable coding agent for small-context local models by a virtual-memory
+layer that treats the LLM context window as a cache.
+
+**Support matrix:** Linux + systemd-user + NVIDIA validated. Any OpenAI-compatible endpoint
+works without the local backend (optional features degrade gracefully). macOS/Windows
+unsupported.
+
+> **Install steps → [INSTALL.md](INSTALL.md)** (no features described there — installation only).
+
+---
+
+## What is this?
+
+A self-hosted alternative to cloud coding agents. The stack is two layers:
+
+1. **Agent layer** — the [pi](https://github.com/earendil-works/pi) coding agent plus this repo's extension
+   package (`packages/pi-context/`). Pure TypeScript, no GPU required.
+2. **Local backend (optional)** — llama.cpp + llama-swap serving large-context models with
+   KV-cache slot management, behind the standard OpenAI-compatible API.
+
+The extension layer's core idea: **the LLM context window (~24k usable tokens) is an L1
+cache.** Task state, conversation memory, tool data, and skills all live outside the context
+and are paged in on demand — like an operating system's virtual memory.
+
+```
+LLM context (~24k)  = L1 cache      [TASK STATE] injected fresh every call
+progress steps      = registers     plan state on disk, re-injected automatically
+IPython kernel      = RAM           session-lived python, survives compaction/reload
+offload ledger      = SSD paging    full-fidelity archive, recall() by keyword
+session JSONL       = cold store    lossless, never in the hot path
+```
+
+## Why pi-stack exists
+
+Cloud agents are subscription-gated, telemetry-bound, and their context vanishes at
+subscription end. Self-hosting gives you control — but a small-context local model fails as
+a coding agent for a different reason than a large one: it **forgets**. Context compaction
+deletes in-flight work; long sessions lose the thread; re-reading files burns the window.
+
+pi-stack fixes the forgetting, not the model:
+
+- task state survives compaction, reloads, and session death;
+- stale transcript is paged out losslessly and recalled on demand;
+- heavy data never enters context (kernel + context store hold it in RAM);
+- the model is told — in system prompt, in task-state blocks, and in auto-injected lessons —
+  how to use each of those mechanisms.
+
+Result: a local model that behaves like a large-context agent for the work that matters.
+
+---
+
+## Features
+
+### 1. Virtual-memory runtime (the core design)
+Every memory mechanism in the stack is one tier of a single cache hierarchy, and the
+extension layer is the MMU: context is L1 (small, fast, evictable), task state is registers,
+the IPython kernel is RAM, the offload ledger is SSD, session JSONL is cold storage.
+**Why it exists:** a coding task exceeds any small context window; without paging, compaction
+silently deletes work. With it, state is durable and the model always sees the present.
+
+### 2. Progress Buffer (`progress` tool + `recall`)
+A single-writer, schema-validated plan store: steps with dependencies, statuses, notes, and
+artifact pointers, persisted to disk and re-injected as a `[TASK STATE]` block before **every**
+LLM call. `recall` searches the compacted-away archive by keyword (grep or LLM-condensed
+digest). **Why it exists:** small-context models lose orientation after compaction; this is
+the anchor that makes forgetting survivable.
+
+### 3. Context Budget Manager
+Predictive, pre-request governance of the context window:
+
+- **Offload ledger** — stale tool results evicted *before* the request, full fidelity kept
+  off-prompt; the model keeps pointer rows (`varName[i..j]`), never the payload.
+- **Living Manifest** — a table of what's offloaded, injected so the model knows what it can
+  `budget.recall` / `recall` without burning context to find out.
+- **Dedup** — near-duplicate offloads and reads collapsed.
+- **Floor guard + auto-compact gate** — when the window is too small to run the mitigation
+  cascade, context is compacted once with the task-state protected; kills the offload↔compact
+  loop.
+- **Mitigation cascade** — ordered, deterministic steps from "drop stale payloads" to "compact".
+
+**Why it exists:** offloading alone is not enough — a context that can't shrink below its
+floor loops; governance must predict and act *before* the request, not react to a failure.
+→ docs: `packages/pi-context/components/context-budget/FLOOR-LOOP-FIX.md`,
+`AUTO-COMPACT-GUIDE.md`
+
+### 4. iKernel — persistent IPython (`python` tool)
+One session-lived Python kernel. Variables, dataframes, and loaded datasets survive across
+turns and stay in RAM; only summaries enter context. Output capped at 4 KB with the full log
+on disk; rich media written to files, never base64. Auto-bootstraps its own venv on first
+use (stdlib-only, no pip at boot).
+**Why it exists:** data work in-context means re-reading the same file every turn and dumping
+raw output into the window; keeping state in a kernel makes analysis incremental instead of
+repeated.
+→ code: `packages/kernel/`
+
+### 5. Kernel Context Store (`context_store` tool)
+Named, RAM-resident objects that survive compaction and session reloads, referenced by
+pointer without entering the prompt unless queried; queries return summaries only.
+**Why it exists:** "context compression" that loses data is not compression; large
+intermediate results (parsed datasets, embeddings, caches) must persist losslessly while
+costing zero context.
+
+### 6. Session summariser (`sessions` tool + auto-injection)
+Deterministic JSON state map written on shutdown (goal, completed work, key decisions, open
+questions, next steps) — no LLM summarization. The previous session's closing state is
+auto-injected as `[PREV SESSION]`; `sessions` searches history across sessions/projects.
+**Why it exists:** sessions die; the next session shouldn't start blind. Deterministic state
+maps beat LLM summaries for exactness and cost.
+
+### 7. Learning loop (`learn` tool)
+Rule-level lessons stored as prose: failures first, then patterns/preferences/workflows.
+Project-scoped or global; matching lessons auto-inject as `[LEARNED]` blocks.
+**Why it exists:** corrections should persist as rules, not die with the transcript; a
+mistake repeated in session 50 is a design flaw, and the fix belongs in every future session.
+
+### 8. Project skills (`.skills` manifest)
+Per-project selection of installed skills via committed `.skills` file — `@profile`
+references, names, glob patterns, `!`-exclusions. Resolved fresh each session, injected into
+the system prompt, hard-capped at 60 skills.
+**Why it exists:** injecting *all* installed skills measured ~76K tokens — 99% of the system
+prompt. Skills must be curated per project, not hoisted globally.
+
+### 9. Source-analysis tools (`map_project_structure`, `read_file_chunk`)
+Capped directory tree with size annotations; bounded line-range slicing with seamless paging.
+**Why it exists:** whole-file reads blow up context on large repos and huge logs; map first,
+read slices, and a 2 GB file costs context only for the slice actually examined.
+
+### 10. Quality-of-life extensions
+- **Path rewrite** — case-insensitive path resolution (fixes README.md-style casing bugs
+  transparently). **Why:** agents that hallucinate path casing fail silently.
+- **`/cc` KV-slot save/restore** — seconds → milliseconds when returning to an interrupted
+  conversation. **Why:** cold KV rebuild is the dominant resume cost on local backends.
+- **`/clear` with resumable history** — starts a new session while keeping the old one
+  searchable via `sessions`. **Why:** "clear context" shouldn't mean "lose history".
+- **Live footer** — tok/s, compaction counter, context gauge (turns green→red at
+  thresholds), task-state progress. **Why:** the model and user need to see cache state to
+  reason about when to act.
+
+### 11. Inference backend & VRAM management (optional)
+llama-swap (one model resident, on-demand swaps), per-model TTL auto-unload (VRAM freed 30
+min after last request), systemd sleep guard (holds `systemd-inhibit` while a model is
+loaded). **Why it exists:** a single GPU must serve multiple models without contention or
+mid-session suspension; everything degrades gracefully when the backend is absent.
+
+### 12. Release & reproducibility
+Dependency versions are pinned and verified before every release; the pinning/release
+tooling lives outside this repo. **Why it exists:** an agent stack that silently drifts
+after upgrades is unusable; every component's behavior must be pinned and provable.
+
+### 13. Model-side discipline (`config/pi/SYSTEM.md`)
+System-prompt rules teaching the model to use the mechanisms above: map before reading,
+slices not dumps for code, ingest data once into the kernel and query RAM, keep task state
+current. **Why it exists:** tooling only works if the model actually uses it correctly; the
+system prompt is where behavior is programmed.
+
+### 14. Payload recording & growth analysis (`/payload-record` + `payload_growth`)
+Opt-in wire-level recording of every provider request (`before_provider_request` hook →
+full payload dumped to `$XDG_STATE_HOME/pi-stack/recordings/`, pruned at 200 files) plus
+a deterministic `payload_growth` tool: per-request token split (system/tools/history),
+growth deltas, big-jump flags (>2× avg && >1k), top expensive tool calls by args+result,
+plus message-level lookup (`action: messages` — filter by range/keyword/tool-name glob).
+Zero LLM cost, reuses the context-budget token estimator. **Why it exists:** context
+growth is the failure mode this stack exists to fight — you need wire-level evidence of
+where tokens go before you can page it out. Exact on full-history providers (llama-swap);
+undercounts on incremental-payload providers (Anthropic threads, Codex WS).
+→ components: `packages/pi-context/components/payload-recorder.ts`, `growth-analyze.ts`
+→ design borrowed from **catlain/pi-context-manager** (MIT) — its `/record` +
+  `payload_analyze` (growth/expensive/budget) are the same feature set:
+  https://github.com/catlain/pi-context-manager
+
+### 15. Type-aware tool-result formatters (`tool-result-formatters`)
+At result time, clean/squeeze large tool outputs by type: bash ANSI-strip +
+blank-line collapse, web_fetch/web_search head/tail truncation, verbose-error
+squeeze. Results under 2k chars pass through untouched. Anything omitted is
+stashed raw under `$XDG_STATE_HOME/pi-stack/raw-results/` (200-file prune) and
+the stub names the path — the lossless-preservation rule. Design borrowed from
+catlain/pi-context-manager (MIT), adapted: raw output is always preserved.
+
+---
+
+## Architecture overview
+
+```
+pi CLI  ──loads──►  packages/pi-context  (extensions: budget manager, progress buffer,
+                     kernel tool, skills, learning, summariser, footer, …)
+                          │
+                          ├──► persistent IPython kernel (packages/kernel + sidecar venv)
+                          ├──► OpenAI-compatible endpoint ──► llama-swap ──► llama.cpp
+                          │        (contract files in config/ resolve endpoints;
+                          │         absent backends disable optional features)
+                          └──► state under $XDG_STATE_HOME/pi_context/ (progress,
+                               offload ledger, session summaries, kernel venv)
+```
+
+Four concerns, four repos — agent layer, inference backend, desktop widget, RAG overlay —
+communicating only through contract files (resolved by `packages/core/lib/config-paths.ts`).
+
+## Repository layout
+
+```
+packages/pi-context/   the agent extensions + tests (the bulk of the repo)
+packages/core/         shared libs (config-paths, optional-infra) + kernel sidecar
+packages/kernel/       python tool + context store + venv bootstrap
+config/pi/             SYSTEM.md + SYSTEM.header.md (system-prompt rules)
+scripts/               install.sh · install-lib.sh
+```
+
+Per-feature design docs live next to their code.
+
+## Known platform constraints (honest limits)
+
+- pi's footer is one global slot — all footer segments live in one extension.
+- llama-swap serves ONE model at a time; cross-model calls cost a load/unload cycle.
+- `recall` needs a configured summary endpoint; degrades to full-fidelity search otherwise.
+- Linux + systemd-user + NVIDIA validated; other setups should work but are untested.
+
+## Install
+
+**[INSTALL.md](INSTALL.md)** — agent layer only, no GPU required.
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE). Copyright 2026 Akram Toutounji.

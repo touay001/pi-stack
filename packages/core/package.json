@@ -1,0 +1,11 @@
+{
+  "name": "@pi-context/core",
+  "version": "0.1.0",
+  "description": "Shared kernel-agnostic primitives for the pi-stack extensions (logging, endpoint registry, config paths, local-provider classification, sidecar client). No dependencies beyond Node builtins.",
+  "type": "module",
+  "license": "SEE-LICENSE-IN-REPO-ROOT",
+  "exports": {
+    "./lib/*.js": "./lib/*.ts",
+    "./kernel/*.js": "./kernel/*.ts"
+  }
+}
