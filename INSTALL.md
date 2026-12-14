@@ -115,6 +115,22 @@ Point `settings.json` at a cloud provider (`defaultProvider`/`defaultModel`), or
 `--provider/--model` per invocation. Everything except the optional local-only
 capabilities (KV slot persistence, semantic dedup, llama-health) works without one.
 
+## 9. Uninstall
+
+```sh
+cd ~/.local/share/pi-stack
+pi uninstall .          # removes the extension source from settings (pi list should be empty)
+rm "$A/SYSTEM.md"       # remove the copied system prompt (A=~/.pi/agent, or your PI_CODING_AGENT_DIR)
+```
+
+Optional cleanup:
+- Remove the `compaction` key you merged into `settings.json` in step 5 (pi's default resumes).
+- Delete the clone: `rm -rf ~/.local/share/pi-stack`.
+- Delete the kernel venv: `rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/pi_stack/venv"` (path from step 6).
+- Remove the CLI itself: `npm uninstall -g @earendil-works/pi-coding-agent`.
+
+Verify: `pi list` shows no pi-stack entries, and `pi -p 'reply ok'` runs without this stack's footer.
+
 ---
 
 **Not covered here:** local inference backend (weights, llama.cpp, llama-swap,
