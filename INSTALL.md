@@ -133,6 +133,12 @@ Optional cleanup:
 
 Verify: `pi list` shows no pi-stack entries, and `pi -p 'reply ok'` runs without this stack's footer.
 
+**Reinstalling over an existing setup?** `pi list` first. Sources from previous
+installs must go (`pi uninstall .` from each old folder, or prune the `packages`
+array in `settings.json`) — several registrations means the extension loads
+several times. And `rm -f "$A/SYSTEM.md"` before copying the new one: a leftover
+dangling symlink (e.g. pointing into a deleted repo path) makes `cp` fail.
+
 ---
 
 **Not covered here:** local inference backend (weights, llama.cpp, llama-swap,
