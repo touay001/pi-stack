@@ -65,13 +65,15 @@ mkdir -p "$A"
 cp config/pi/SYSTEM.md "$A/"
 ```
 
-Merge into `$A/settings.json` (keep the `packages` entry `pi install` wrote):
+Merge into `$A/settings.json` (keep the `packages` entry `pi install` wrote) — do this
+programmatically, never by pasting a JSON block into the file (a stray `{` where a
+property name is expected makes the whole file unparseable and pi falls back to defaults):
 
-```json
-{ "compaction": { "enabled": false } }
+```sh
+node -e 'const fs=require("fs"),p=process.env.HOME+"/.pi/agent/settings.json";const s=JSON.parse(fs.readFileSync(p,"utf8"));s.compaction={enabled:false};fs.writeFileSync(p,JSON.stringify(s,null,2)+"\n");'
 ```
 
-Plus your own `defaultProvider` / `defaultModel`.
+Plus your own `defaultProvider` / `defaultModel` (same pattern: parse, set keys, write).
 
 > `compaction.enabled=false` is required — pi's built-in LLM summarizer conflicts with
 > this stack's context management. Do not skip this step.
