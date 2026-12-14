@@ -1,9 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import {
 	A_CONFIG_DIR,
 	LEGACY_A_CONFIG_DIR,
@@ -17,24 +15,11 @@ import {
 } from "@pi-context/core/lib/config-paths.js";
 
 /**
- * The config namespace has TWO implementations, because it is read from two
- * languages: lib/config-paths.ts (TypeScript) and scripts/config-path.sh (shell:
- * installers and the floor-bound / marathon harnesses, which rewrite config.json
- * and restore it). Shell cannot import TypeScript, so the rules are mirrored —
- * which is exactly how "one fact, two owners" drifts back into existence after a
- * namespace move.
- *
- * This file is the thing that prevents that. ONE golden matrix, consumed by both
- * implementations: every case asserts the same expectation against the TS resolver
- * (on a fake fs, so the fixture is deterministic on any machine) and against the
- * shell resolver (on real temp dirs). If either side's rule changes — precedence,
- * the legacy window, "new wins when both exist", no-base-dir handling — exactly one
- * of the two assertions breaks and says which one.
+ * Config-namespace resolution, asserted against lib/config-paths.ts on a fake fs
+ * (deterministic on any machine): precedence, the legacy window, "new wins when
+ * both exist", no-base-dir handling. (The shell mirror it used to be pinned
+ * against — scripts/config-path.sh — left with the internal tooling.)
  */
-
-const here = path.dirname(fileURLToPath(import.meta.url));
-const repoRoot = path.join(here, "..", "..", "..", "..");
-const shellResolver = path.join(repoRoot, "scripts", "config-path.sh");
 
 const NEW = A_CONFIG_DIR; // pi_context
 const LEG = LEGACY_A_CONFIG_DIR; // pi_stack — honoured for one release
@@ -112,63 +97,17 @@ function fakeIo(files: string[], dirs: string[], base: string): ConfigPathIo {
 	};
 }
 
-/** Materialise the same layout on a real disk for the shell half to read. */
-function realBaseWith(c: Case): string {
-	const base = mkdtempSync(path.join(tmpdir(), "cfg-ns-"));
-	for (const rel of c.files) {
-		const p = path.join(base, rel);
-		mkdirSync(path.dirname(p), { recursive: true });
-		writeFileSync(p, `contents of ${rel}\n`);
-	}
-	for (const rel of c.dirs ?? []) mkdirSync(path.join(base, rel), { recursive: true });
-	return base;
-}
-
-function shellResolve(base: string, file: string): string {
-	return execFileSync(shellResolver, [file], { encoding: "utf8", env: { ...process.env, HOME: "", XDG_CONFIG_HOME: base } }).trim();
-}
-
-/**
- * Run the shell resolver capturing BOTH streams without depending on an exception.
- * execFileSync only surfaces stderr when it throws (non-zero exit), so a successful
- * run that *warns* on stderr — the "already exists, not clobbering" case exits 0 and
- * prints nothing to stdout — looked silent and the assertion could never see the
- * notice. stdout carries moved names (callers parse them), stderr carries the notice,
- * so both must be readable regardless of exit status.
- */
-function shellRun(args: string[], base: string, home = "") { 
-	const r = spawnSync(shellResolver, args, { encoding: "utf8", env: { ...process.env, HOME: home, XDG_CONFIG_HOME: base } });
-	return { stdout: (r.stdout ?? "").trim(), stderr: (r.stderr ?? "").trim(), status: r.status ?? -1 };
-}
-
-describe("config namespace: one golden matrix, two implementations", () => {
-	it("the shell resolver exists and is executable", () => {
-		expect(existsSync(shellResolver)).toBe(true);
-	});
-
+describe("config namespace: golden matrix", () => {
 	for (const c of CASES) {
-		it(`${c.name} — TS and shell agree`, () => {
+		it(`${c.name}`, () => {
 			const ts = configFilePath(c.file, { XDG_CONFIG_HOME: FAKE_BASE }, FAKE_BASE, fakeIo(c.files, c.dirs, FAKE_BASE));
 			expect(ts).toBe(path.join(FAKE_BASE, c.expect));
-
-			const base = realBaseWith(c);
-			const sh = shellResolve(base, c.file);
-			expect(sh).toBe(path.join(base, c.expect));
 		});
 	}
 
-	it("both sides refuse to guess when no base dir resolves", () => {
-		// TS: null, so a caller cannot write to a path built from an empty string.
+	it("refuses to guess when no base dir resolves", () => {
+		// null, so a caller cannot write to a path built from an empty string.
 		expect(configFilePath("config.json", {}, "", fakeIo([], [], FAKE_BASE))).toBeNull();
-		// Shell: exit 2. Without this the shell would resolve "/.config/pi_context/…"
-		// from an empty HOME and silently read/write a file nothing else uses.
-		let code = 0;
-		try {
-			execFileSync(shellResolver, ["config.json"], { encoding: "utf8", env: { ...process.env, HOME: "", XDG_CONFIG_HOME: "" } });
-		} catch (err) {
-			code = (err as { status?: number }).status ?? 0;
-		}
-		expect(code).toBe(2);
 	});
 
 	it("candidate order is new-then-legacy, and writing always targets the new dir", () => {
@@ -231,29 +170,9 @@ describe("migration: never clobber, copy before unlink, per file", () => {
 		expect(migrateLegacyAConfig({ XDG_CONFIG_HOME: base }, base).length).toBe(0);
 	});
 
-	it("the shell --migrate keeps the same two guarantees", () => {
-		const base = layout({ legacyFiles: ["config.json"] });
-		const out = execFileSync(shellResolver, ["--migrate"], { encoding: "utf8", env: { ...process.env, HOME: "", XDG_CONFIG_HOME: base } });
-		expect(out.trim().split("\n")).toContain("config.json");
-		expect(existsSync(path.join(base, NEW, "config.json"))).toBe(true);
-		expect(existsSync(path.join(base, LEG, "config.json"))).toBe(false);
-
-		// Both present → nothing moved, nothing clobbered, legacy left in place, and
-		// the reason is said out loud on stderr (stdout stays parseable).
-		const base2 = layout({ newFiles: ["config.json"], legacyFiles: ["config.json"] });
-		const before = readFileSync(path.join(base2, NEW, "config.json"), "utf8");
-		const run = shellRun(["--migrate"], base2);
-		expect(readFileSync(path.join(base2, NEW, "config.json"), "utf8")).toBe(before);
-		expect(existsSync(path.join(base2, LEG, "config.json"))).toBe(true);
-		expect(run.stdout).toBe(""); // nothing was moved
-		expect(run.stderr).toMatch(/clobber|exists/);
-	});
-
-	it("a missing legacy dir is a silent no-op on both sides", () => {
+	it("a missing legacy dir is a silent no-op", () => {
 		resetMigrationGuard();
 		const base = mkdtempSync(path.join(tmpdir(), "cfg-none-"));
 		expect(migrateLegacyAConfig({ XDG_CONFIG_HOME: base }, base)).toEqual([]);
-		const out = execFileSync(shellResolver, ["--migrate"], { encoding: "utf8", env: { ...process.env, HOME: "", XDG_CONFIG_HOME: base } });
-		expect(out.trim()).toBe("");
 	});
 });

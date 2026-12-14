@@ -26,8 +26,7 @@ sessions/
 # never delete as "debris": the running kernel talks through them.
 kernel-ipc-*
 
-# pi project-scope skills (machine-local symlinks into ~/.agents/skills;
-# manage with scripts/pi-skills.sh)
+# pi project-scope skills (machine-local symlinks into ~/.agents/skills)
 .pi/skills/
 
 # machine-local generated config (models projection / install-time packages)

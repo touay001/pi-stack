@@ -10,9 +10,6 @@
       "packages/kernel/kernel-context-store.ts"
     ]
   },
-  "scripts": {
-    "typecheck": "node scripts/typecheck.mjs"
-  },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*"
   },

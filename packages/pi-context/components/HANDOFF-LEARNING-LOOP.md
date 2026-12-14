@@ -116,5 +116,5 @@ delivered and verified live:
 - live two-session e2e passed (injection + `sessions show` both confirmed); LLM path produced a
   real executive summary via swift-27b; degradation paths verified clean.
 
-Full documentation: **docs/session-summariser.md** (root of the repo). Known limitation:
+Known limitation:
 `pi -p --no-session` leaves task_state empty (progress mirror degrades to `undefined.progress.json`).

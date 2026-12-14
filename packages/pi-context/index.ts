@@ -1,6 +1,6 @@
 // packages/pi-context/index.ts — the single manifest entry for pi-context.
 // One jiti module loads every minimal-stack component through this file; each
-// factory is a named export of its component (docs/OSS-LAUNCH-PLAN.md §2.3).
+// factory is a named export of its component.
 // The kernel entries stay OUT: @pi-context/kernel is its own package (§2.2) —
 // until the carve-out lands, the repo-root dev shim lists them directly.
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";

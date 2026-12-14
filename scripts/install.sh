@@ -52,7 +52,6 @@ if have pi; then
 else
   warn "pi not on PATH — install the agent first (npm install -g @earendil-works/pi-coding-agent),"
   info "then run: pi install $REPO"
-  info "(or use ./scripts/bootstrap-agent.sh, which installs the CLI too)"
 fi
 # Legacy symlink farm = double-load. Detect it rather than silently coexisting.
 if [ -e "${PI_AGENT_DIR}/extensions/context-budget" ] || [ -L "${PI_AGENT_DIR}/extensions/tok-per-sec.ts" ]; then

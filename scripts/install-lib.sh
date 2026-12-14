@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # install-lib.sh — shared helpers for the per-concern installers (sourced, not run).
 #
-# Split 2026-11-09 (docs/SPLIT-PLAN.md P2.4): install.sh used to install all
+# Split 2026-11-09: install.sh used to install all
 # three concerns of this repo in one pass — the pi-context agent layer, the
 # llama-infra serving stack, and the Plasma tray applet — with the plasmoid
 # symlink and the systemd units installed unconditionally. That made
@@ -22,11 +22,9 @@
 # Agent dirs honour the same env overrides the agents themselves honour, so a
 # sandbox install (PI_CODING_AGENT_DIR) wires into the sandbox, not the real home.
 PI_AGENT_DIR="${PI_CODING_AGENT_DIR:-${HOME}/.pi/agent}"
-# A's config namespace is pi_context/ (SPLIT-PLAN §S3; was the shared pi_stack/).
-# scripts/config-path.sh is the resolver shell code asks — the shell mirror of
-# lib/config-paths.ts on the TypeScript side; parity is pinned by a golden matrix
-# in packages/pi-context/components/tests/config-paths.test.ts. Renamed from PI_STACK_CONFIG, which
-# named a DIRECTORY here while the two test scripts used the same NAME for a FILE —
+# A's config namespace is pi_context/ (was the shared pi_stack/); the resolver is
+# lib/config-paths.ts (TypeScript side). Renamed from PI_STACK_CONFIG, which
+# named a DIRECTORY here while a harness used the same NAME for a FILE —
 # one name, two meanings, undocumented in both places.
 PI_CONTEXT_CONFIG="${XDG_CONFIG_HOME:-${HOME}/.config}/pi_context"
 LLAMA_INFRA_CONFIG="${XDG_CONFIG_HOME:-${HOME}/.config}/llama_infra"
@@ -69,8 +67,7 @@ copy_config() {  # copy_config <src> <dst> — reference over live, backup first
   # Identical content → leave the file untouched. cp always refreshes mtime,
   # and llama-swap --watch-config reloads (stopping the running engine, which
   # fails in-flight requests with "this instance is draining") on mtime alone,
-  # so a no-op reinstall must not touch the file it owns. Same rule as the
-  # GUARDS loop in install-llama-infra.sh.
+  # so a no-op reinstall must not touch the file it owns.
   if [ -f "$dst" ] && cmp -s "$src" "$dst"; then
     info "ok (already current): $dst"
     return 0
