@@ -99,8 +99,10 @@ uv pip install -r packages/core/kernel/requirements.txt --python "$V/bin/python"
 2. Smoke test (cloud provider or local backend; see step 8 if none):
 
 ```sh
-pi -p --no-session "Use the progress tool: add a step titled 'smoke'. Then quote the first line of your context's [TASK STATE] block."
+pi -p --no-session "Use the progress tool: add a step titled 'smoke', then list the steps, and report exactly what the tool returned."
 # add --provider/--model here if you haven't set defaults in settings.json
+# A tool round-trip is the install check. Don't look for a [TASK STATE] quote here:
+# a fresh one-shot session injects nothing until a step exists (by design).
 # expect the [TASK STATE] line quoted back — proves extensions load + state injection works
 ```
 
