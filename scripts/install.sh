@@ -50,14 +50,26 @@ if have pi; then
     info "manifest: $(node -e 'const p=require(process.argv[1]+"/package.json");console.log(p.pi.extensions.length+" entries")' "$REPO") (root package.json pi.extensions)"
   fi
 else
-  warn "pi not on PATH — install the agent first (npm install -g @earendil-works/pi-coding-agent),"
+  warn "pi not on PATH — install the agent first (INSTALL.md §2: npm install -g @earendil-works/pi-coding-agent),"
   info "then run: pi install $REPO"
+fi
+
+step "package dependencies"
+# `pi install` only records the path. Every extension entry imports
+# @pi-context/core, which resolves through the clone's own node_modules link —
+# only npm creates it. Without this step nothing loads.
+if have npm; then
+  run "npm ci --prefix '$REPO' --no-audit --no-fund"
+  if [ "$DRY" = 0 ]; then
+    info "linked: $REPO/node_modules/@pi-context/core"
+  fi
+else
+  warn "npm not on PATH — run \`npm ci\` inside $REPO, or no extension entry will load"
 fi
 # Legacy symlink farm = double-load. Detect it rather than silently coexisting.
 if [ -e "${PI_AGENT_DIR}/extensions/context-budget" ] || [ -L "${PI_AGENT_DIR}/extensions/tok-per-sec.ts" ]; then
   warn "legacy symlink-farm entries detected under ${PI_AGENT_DIR}/extensions/ —"
-  info "they duplicate the package (double-load). Remove them (see the P2 record in"
-  info "packages/pi-context/components/context-budget/todo.md)."
+  info "they duplicate the package (double-load). Remove them."
 fi
 
 step "SYSTEM.md"

@@ -31,6 +31,22 @@ npm install -g @earendil-works/pi-coding-agent
 pi --version
 ```
 
+`EACCES`? npm installs into its global prefix, which is root-owned when Node comes
+from a distro package (`npm config get prefix` prints `/usr` or `/usr/local`). Either:
+
+```sh
+# a) system-wide
+sudo npm install -g @earendil-works/pi-coding-agent
+
+# b) into your home directory — then ~/.local/bin must be on your PATH
+npm config set prefix "$HOME/.local"
+npm install -g @earendil-works/pi-coding-agent
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc   # zsh: ~/.zshrc
+```
+
+Open a new shell after b). With Node from nvm or Homebrew the plain command already
+works.
+
 Cloud providers? Sign in once inside `pi` (creates `auth.json` in the agent dir).
 
 ## 3. Get this repo
@@ -44,7 +60,11 @@ cd ~/.local/share/pi-stack
 
 ```sh
 pi install .
+npm ci    # in the clone — links the @pi-context/core dependency
 ```
+
+`pi install .` only records the path. Without `npm ci`, every extension entry fails
+to load with `Cannot find module '@pi-context/core/...'`.
 
 Rules:
 - **Register exactly ONE source** — never a local path *and* a git URL in the same
@@ -78,6 +98,34 @@ Plus your own `defaultProvider` / `defaultModel` (same pattern: parse, set keys,
 > `compaction.enabled=false` is required — pi's built-in LLM summarizer conflicts with
 > this stack's context management. Do not skip this step.
 
+### Provider
+
+The §7 smoke test needs a model. Cloud providers: sign in inside `pi` (§2). A local
+OpenAI-compatible endpoint (llama-swap, a llama.cpp server, Ollama, vLLM, …) has to be
+listed in `$A/models.json` first — pi only offers providers it knows. Create the file:
+
+```json
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "local": {
+      "baseUrl": "http://127.0.0.1:8080/v1",
+      "api": "openai-completions",
+      "apiKey": "local",
+      "models": [{ "id": "your-model-id" }]
+    }
+  }
+}
+```
+
+`id` is the name the endpoint serves (`curl http://127.0.0.1:8080/v1/models`); the
+`apiKey` is a placeholder most local servers ignore. Then set the defaults, same
+pattern as above:
+
+```sh
+node -e 'const fs=require("fs"),p=process.env.HOME+"/.pi/agent/settings.json";const s=JSON.parse(fs.readFileSync(p,"utf8"));s.defaultProvider="local";s.defaultModel="your-model-id";fs.writeFileSync(p,JSON.stringify(s,null,2)+"\n");'
+```
+
 ## 6. Kernel venv (optional — auto-built on first use)
 
 The `python` tool bootstraps `$XDG_STATE_HOME/pi_stack/venv` on first use (~1 min).
@@ -86,6 +134,10 @@ To pre-build:
 ```sh
 ./scripts/install.sh --venv
 ```
+
+`install.sh` also redoes §4 and the `SYSTEM.md` step of §5 — safe to re-run. It links
+`$A/SYSTEM.md` to the clone instead of copying it; your §5 copy is kept as
+`SYSTEM.md.bak.*`.
 
 Or manually:
 
@@ -110,13 +162,15 @@ pi -p --no-session "Use the progress tool: add a step titled 'smoke', then list 
 
 3. Kernel persistence, same session: `x = 41+1`, then `print(x)` must say 42.
    NameError → the venv bootstrap failed (step 6).
-4. Interactive: launch `pi`, send one message — a two-line footer (tok/s · ⟳N · gauge)
-   appears after the reply.
+4. Interactive: launch `pi`, send one message — a status line (tok/s · context gauge ·
+   LED) appears under the input editor. `⟳N` is the compaction count, so it is absent
+   until a compaction has happened.
 
 ## 8. No local backend?
 
 Point `settings.json` at a cloud provider (`defaultProvider`/`defaultModel`), or pass
-`--provider/--model` per invocation. Everything except the optional local-only
+`--provider/--model` per invocation. Have a local endpoint instead? See *Provider*
+under §5. Everything except the optional local-only
 capabilities (KV slot persistence, semantic dedup, llama-health) works without one.
 
 ## 9. Uninstall
@@ -124,14 +178,17 @@ capabilities (KV slot persistence, semantic dedup, llama-health) works without o
 ```sh
 cd ~/.local/share/pi-stack
 pi uninstall .          # removes the extension source from settings (pi list should be empty)
-rm "$A/SYSTEM.md"       # remove the copied system prompt (A=~/.pi/agent, or your PI_CODING_AGENT_DIR)
+rm -f "$A/SYSTEM.md"    # remove the system prompt (A=~/.pi/agent, or your PI_CODING_AGENT_DIR)
+rm -f "$A"/SYSTEM.md.bak.*   # only present if install.sh (§6) swapped the copy for a link
 ```
 
 Optional cleanup:
 - Remove the `compaction` key you merged into `settings.json` in step 5 (pi's default resumes).
 - Delete the clone: `rm -rf ~/.local/share/pi-stack`.
 - Delete the kernel venv: `rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/pi_stack/venv"` (path from step 6).
-- Remove the CLI itself: `npm uninstall -g @earendil-works/pi-coding-agent`.
+- Remove the CLI itself: `npm uninstall -g @earendil-works/pi-coding-agent` — with
+  `sudo` if you used §2 option a). Option b) also leaves the `prefix=` line in
+  `~/.npmrc` and the PATH line in `~/.bashrc`.
 
 Verify: `pi list` shows no pi-stack entries, and `pi -p 'reply ok'` runs without this stack's footer.
 
