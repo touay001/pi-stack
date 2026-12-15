@@ -45,18 +45,35 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc   # zsh: ~/.zshrc
 ```
 
 Open a new shell after b). With Node from nvm or Homebrew the plain command already
-works.
+works. Login shells (`su -`, ssh) read `~/.profile`, not `~/.bashrc` — with a distro
+Node, add the PATH line there too, or call `~/.local/bin/pi` by full path.
 
-Cloud providers? Sign in once inside `pi` (creates `auth.json` in the agent dir).
+## 3. Give pi a model
 
-## 3. Get this repo
+The CLI alone cannot hold a session — pi needs an LLM: a cloud provider (API key or
+OAuth sign-in) or a local OpenAI-compatible endpoint. Set one up before the §8 smoke
+test, then point `settings.json` at it with the `defaultProvider`/`defaultModel`
+one-liner in §6.
+
+**Cloud provider** — sign in once inside `pi` (writes `auth.json` to the agent dir),
+or export the provider's key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, …) and pi picks
+it up from the environment.
+
+**Local endpoint** — any OpenAI-compatible server (llama.cpp/llama-swap, Ollama,
+vLLM, …) works; install it with its own tooling (out of scope here). List it in
+`$A/models.json` — §6 *Provider* has the file and the defaults one-liner. Check it
+answers first: `curl http://127.0.0.1:8080/v1/models`.
+
+Wired? `pi -p --no-session 'reply ok'` should get a reply.
+
+## 4. Get this repo
 
 ```sh
 git clone https://github.com/touay001/pi-stack ~/.local/share/pi-stack
 cd ~/.local/share/pi-stack
 ```
 
-## 4. Register the extension package with pi
+## 5. Register the extension package with pi
 
 ```sh
 pi install .
@@ -76,7 +93,7 @@ Rules:
 PI_CODING_AGENT_DIR=/tmp/pi-sandbox pi install .
 ```
 
-## 5. Wire the config files
+## 6. Wire the config files
 
 Copy `config/pi/` files into the agent dir (`A=~/.pi/agent`):
 
@@ -100,9 +117,9 @@ Plus your own `defaultProvider` / `defaultModel` (same pattern: parse, set keys,
 
 ### Provider
 
-The §7 smoke test needs a model. Cloud providers: sign in inside `pi` (§2). A local
-OpenAI-compatible endpoint (llama-swap, a llama.cpp server, Ollama, vLLM, …) has to be
-listed in `$A/models.json` first — pi only offers providers it knows. Create the file:
+The §8 smoke test needs a model (§3). A local OpenAI-compatible endpoint (llama-swap,
+a llama.cpp server, Ollama, vLLM, …) has to be listed in `$A/models.json` first — pi
+only offers providers it knows. Create the file:
 
 ```json
 {
@@ -139,7 +156,7 @@ node -e 'const fs=require("fs"),p=process.env.HOME+"/.pi/agent/settings.json";co
 Adding and selecting skills: [HOWTO.md](HOWTO.md). Anything in `~/.pi/agent/skills` stays
 on in every project; delete the `skills` key to get pi's default back.
 
-## 6. Kernel venv (optional — auto-built on first use)
+## 7. Kernel venv (optional — auto-built on first use)
 
 The `python` tool bootstraps `$XDG_STATE_HOME/pi_stack/venv` on first use (~1 min).
 To pre-build:
@@ -148,8 +165,8 @@ To pre-build:
 ./scripts/install.sh --venv
 ```
 
-`install.sh` also redoes §4 and the `SYSTEM.md` and `Skills` steps of §5 — safe to
-re-run. It links `$A/SYSTEM.md` to the clone instead of copying it; your §5 copy is
+`install.sh` also redoes §5 and the `SYSTEM.md` and `Skills` steps of §6 — safe to
+re-run. It links `$A/SYSTEM.md` to the clone instead of copying it; your §6 copy is
 kept as `SYSTEM.md.bak.*`.
 
 Or manually:
@@ -160,10 +177,10 @@ uv venv "$V" --python python3
 uv pip install -r packages/core/kernel/requirements.txt --python "$V/bin/python"
 ```
 
-## 7. Verify — stop at the first failure
+## 8. Verify — stop at the first failure
 
 1. `pi list` — all entries from ONE source, no duplicates.
-2. Smoke test (cloud provider or local backend; see step 8 if none):
+2. Smoke test (cloud provider or local backend; see step 9 if none):
 
 ```sh
 pi -p --no-session "Use the progress tool: add a step titled 'smoke', then list the steps, and report exactly what the tool returned."
@@ -178,33 +195,33 @@ pi -p --no-session "Use the progress tool: add a step titled 'smoke', then list 
    model that has a key. The provider name must be the same in both files (`local` above).
 
 3. Kernel persistence, same session: `x = 41+1`, then `print(x)` must say 42.
-   NameError → the venv bootstrap failed (step 6).
+   NameError → the venv bootstrap failed (step 7).
 4. Interactive: launch `pi`, send one message — a status line (tok/s · context gauge ·
    LED) appears under the input editor. `⟳N` is the compaction count, so it is absent
    until a compaction has happened.
 
-## 8. No local backend?
+## 9. No local backend?
 
 Point `settings.json` at a cloud provider (`defaultProvider`/`defaultModel`), or pass
 `--provider/--model` per invocation. Have a local endpoint instead? See *Provider*
-under §5. Everything except the optional local-only
+under §6. Everything except the optional local-only
 capabilities (KV slot persistence, semantic dedup, llama-health) works without one.
 
-## 9. Uninstall
+## 10. Uninstall
 
 ```sh
 cd ~/.local/share/pi-stack
 pi uninstall .          # removes the extension source from settings (pi list should be empty)
 rm -f "$A/SYSTEM.md"    # remove the system prompt (A=~/.pi/agent, or your PI_CODING_AGENT_DIR)
-rm -f "$A"/SYSTEM.md.bak.*   # only present if install.sh (§6) swapped the copy for a link
+rm -f "$A"/SYSTEM.md.bak.*   # only present if install.sh (§7) swapped the copy for a link
 ```
 
 Optional cleanup:
-- Remove the `compaction` key you merged into `settings.json` in step 5 (pi's default resumes).
+- Remove the `compaction` key you merged into `settings.json` in step 6 (pi's default resumes).
 - Remove the `skills` key from `settings.json` to get pi's default skill loading back
   (every skill in `~/.pi/agent/skills` and `~/.agents/skills`, in every session).
 - Delete the clone: `rm -rf ~/.local/share/pi-stack`.
-- Delete the kernel venv: `rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/pi_stack/venv"` (path from step 6).
+- Delete the kernel venv: `rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/pi_stack/venv"` (path from step 7).
 - Remove the CLI itself: `npm uninstall -g @earendil-works/pi-coding-agent` — with
   `sudo` if you used §2 option a). Option b) also leaves the `prefix=` line in
   `~/.npmrc` and the PATH line in `~/.bashrc`.

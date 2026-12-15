@@ -168,7 +168,7 @@ project, not hoisted globally.
 **Adding a skill:** the manifest resolves only against the registry `~/.agents/skills/`.
 pi itself loads every skill it finds — `~/.pi/agent/skills` and `~/.agents/skills` alike —
 into every session, so curation needs native loading switched off: the installer and
-INSTALL.md §5 set `"skills": ["!**"]` in `settings.json` (add `+path` entries to keep
+INSTALL.md §6 set `"skills": ["!**"]` in `settings.json` (add `+path` entries to keep
 chosen skills on everywhere). Whatever sits in `~/.pi/agent/skills` is on in every project
 regardless. Step by step: [HOWTO.md](HOWTO.md). In short:
 

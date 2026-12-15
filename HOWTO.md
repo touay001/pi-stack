@@ -47,7 +47,9 @@ description: Work with PDF files — extract text, fill forms, merge pages.
 ```
 
 Copy a folder in, write your own, or use any tool that produces that layout. Symlinks to
-folders kept elsewhere work too. A skill without a `description` is ignored. Adding a
+folders kept elsewhere work too — the target must be readable by whoever installs (a
+link into another user's home silently resolves as an unknown skill). A skill without a
+`description` is ignored. Adding a
 skill changes nothing until a project selects it.
 
 ## 3. Select skills for a project
