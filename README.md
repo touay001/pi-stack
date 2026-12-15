@@ -4,13 +4,13 @@
 
 🌐 **Live site & demo videos → https://touay001.github.io/pi-stack-site/**
 
-**Self-hosted AI coding stack.** A pi coding agent + a llama-swap inference backend,
+**Self-hosted AI coding stack.** A pi coding agent + any OpenAI-compatible inference backend,
 extended into a reliable coding agent for small-context local models by a virtual-memory
 layer that treats the LLM context window as a cache.
 
 **Support matrix:** Linux + systemd-user + NVIDIA validated. Any OpenAI-compatible endpoint
 works without the local backend (optional features degrade gracefully). macOS/Windows
-unsupported.
+currently unsupported.
 
 ---
 
@@ -31,10 +31,10 @@ completely. Compaction doesn't just cost context. It kills it.
 **pi-stack stops treating the transcript as memory.** Decision-relevant state — the live
 plan, what's done, what's next — lives *outside* the transcript in a compact task-state
 buffer (~30 tokens) re-injected before every model call. Compaction can't destroy what
-lives outside the thing being compacted. Nothing is truly discarded: every tool result is
+lives outside the thing being compacted. Nothing is discarded: every tool result is
 archived to disk, and a `recall` tool faults detail back into context on demand. The
-result is not a model that survives long sessions — it's a model that **runs hours-long
-sessions without ever running out of context**, because context was never the bottleneck.
+result is a model that **runs hours-long sessions without ever running out of context**,
+because context was never the bottleneck.
 
 Cloud agents don't escape this — they add subscription gates, telemetry, and context that
 vanishes at payment end. pi-stack **fixes the forgetting, not the model**: task state
@@ -59,8 +59,8 @@ result: a local model that behaves like a large-context agent for the work that 
   situation matches. The stack gets better at *your* codebase over time.
 - **Layered compression & loop mitigation** — lean context turn after turn, with the
   pattern-completion fuel for small-model loops designed out.
-- **Any OpenAI-compatible endpoint** — llama-swap for dynamic local routing, or your
-  cloud provider. Local-first is a choice, not a requirement.
+- **Any OpenAI-compatible endpoint** — llama.cpp/llama-swap, Ollama, or vLLM locally, or
+  your cloud provider. Local-first is a choice, not a requirement.
 - **One-command install, local-first, Apache-2.0** — `pi install .`, zero telemetry,
   514 passing tests.
 
@@ -76,8 +76,8 @@ A self-hosted alternative to cloud coding agents. The stack is two layers:
 
 1. **Agent layer** — the [pi](https://github.com/earendil-works/pi) coding agent plus this repo's extension
    package (`packages/pi-context/`). Pure TypeScript, no GPU required.
-2. **Local backend (optional)** — llama.cpp + llama-swap serving large-context models with
-   KV-cache slot management, behind the standard OpenAI-compatible API.
+2. **Local backend (optional)** — any OpenAI-compatible server (llama.cpp/llama-swap,
+   Ollama, vLLM, …); an optional llama-swap installer ships in `scripts/`.
 
 The extension layer's core idea: **the LLM context window (~24k usable tokens) is an L1
 cache.** Task state, conversation memory, tool data, and skills all live outside the context
@@ -161,11 +161,29 @@ mistake repeated in session 50 is a design flaw, and the fix belongs in every fu
 Per-project selection of installed skills via committed `.skills` file — `@profile`
 references, names, glob patterns, `!`-exclusions. Resolved fresh each session, injected into
 the system prompt, hard-capped at 60 skills.
-**Why it exists:** injecting *all* installed skills measured ~76K tokens — 99% of the system
-prompt. Skills must be curated per project, not hoisted globally.
+**Why it exists:** on a 260-skill registry, injecting *all* skills measured ~76K tokens —
+~99% of the system prompt. The waste scales with your install; skills must be curated per
+project, not hoisted globally.
+
+**Adding a skill:** the manifest resolves only against the registry `~/.agents/skills/`.
+pi itself loads every skill it finds — `~/.pi/agent/skills` and `~/.agents/skills` alike —
+into every session, so curation needs native loading switched off: the installer and
+INSTALL.md §5 set `"skills": ["!**"]` in `settings.json` (add `+path` entries to keep
+chosen skills on everywhere). Whatever sits in `~/.pi/agent/skills` is on in every project
+regardless. Step by step: [HOWTO.md](HOWTO.md). In short:
+
+1. Get the skill into the registry: `npx skills add <owner/repo@skill> -g`, author your own
+   (`npx skills init`), or hand-write `~/.agents/skills/<name>/SKILL.md` (frontmatter
+   `name` + `description`).
+2. Select it per project: one line in `<cwd>/.skills` — exact `name`, `prefix-*` glob,
+   `@profile`, or `!name` to subtract.
+3. Apply: `skills reload` (picks it up on the next LLM call); `/skills` prints the live
+   selection and its token estimate.
 
 ### 9. Source-analysis tools (`map_project_structure`, `read_file_chunk`)
-Capped directory tree with size annotations; bounded line-range slicing with seamless paging.
+Capped directory tree with size annotations; bounded line-range slicing with seamless paging
+(default 200 lines per chunk, up to 1000 on request, hard 48 KB byte cap — whichever hits
+first, so cost per read never scales with file size).
 **Why it exists:** whole-file reads blow up context on large repos and huge logs; map first,
 read slices, and a 2 GB file costs context only for the slice actually examined.
 
@@ -180,11 +198,13 @@ read slices, and a 2 GB file costs context only for the slice actually examined.
   thresholds), task-state progress. **Why:** the model and user need to see cache state to
   reason about when to act.
 
-### 11. Inference backend & VRAM management (optional)
-llama-swap (one model resident, on-demand swaps), per-model TTL auto-unload (VRAM freed 30
-min after last request), systemd sleep guard (holds `systemd-inhibit` while a model is
-loaded). **Why it exists:** a single GPU must serve multiple models without contention or
-mid-session suspension; everything degrades gracefully when the backend is absent.
+### 11. Inference backend (optional — bring your own)
+The stack requires only an OpenAI-compatible endpoint: llama.cpp/llama-swap, Ollama, vLLM,
+LM Studio, or a remote provider. Model lifecycle — loading, swapping, VRAM TTL — belongs to
+your server, not to pi-stack.
+**Why it exists:** the stack must not assume a particular server. Optional extras (KV slot
+persistence, embeddings/rerank sidecars) target llama.cpp-family servers and degrade
+gracefully when absent.
 
 ### 12. Release & reproducibility
 Dependency versions are pinned and verified before every release; the pinning/release
@@ -205,8 +225,8 @@ growth deltas, big-jump flags (>2× avg && >1k), top expensive tool calls by arg
 plus message-level lookup (`action: messages` — filter by range/keyword/tool-name glob).
 Zero LLM cost, reuses the context-budget token estimator. **Why it exists:** context
 growth is the failure mode this stack exists to fight — you need wire-level evidence of
-where tokens go before you can page it out. Exact on full-history providers (llama-swap);
-undercounts on incremental-payload providers (Anthropic threads, Codex WS).
+where tokens go before you can page it out. Exact on full-history providers (llama-swap,
+Ollama); undercounts on incremental-payload providers (Anthropic threads, Codex WS).
 → components: `packages/pi-context/components/payload-recorder.ts`, `growth-analyze.ts`
 → design borrowed from **catlain/pi-context-manager** (MIT) — its `/record` +
   `payload_analyze` (growth/expensive/budget) are the same feature set:
@@ -222,6 +242,19 @@ catlain/pi-context-manager (MIT), adapted: raw output is always preserved.
 
 ---
 
+### 16. Web access (`web_search` + `web_fetch`)
+Keyless-by-default web search (duckduckgo out of the box; searxng via `SEARXNG_URL`,
+brave/serpapi with a key) and URL fetching with readable-text extraction — zero
+external dependencies (Node built-ins), server-rendered pages only, binaries refused.
+A standalone replacement for the Ollama-backed `@ollama/pi-web-search`: works without
+any local Ollama service. No need for subscription to external providers.
+**Why it exists:** the agent needs the live web, but `web_fetch`'s URL comes from the
+model — and a local stack exposes state-changing control planes, making a blind fetch
+a control-plane primitive. So SSRF
+guarding is default-on (loopback/RFC1918/link-local/CGNAT rejected; opt out with
+`PI_WEB_ALLOW_PRIVATE=1`).
+→ components: `packages/pi-context/components/web-search.ts`, `web-fetch.ts`, `lib/net-guard.ts`
+
 ## Architecture overview
 
 ```
@@ -229,7 +262,7 @@ pi CLI  ──loads──►  packages/pi-context  (extensions: budget manager, 
                      kernel tool, skills, learning, summariser, footer, …)
                           │
                           ├──► persistent IPython kernel (packages/kernel + sidecar venv)
-                          ├──► OpenAI-compatible endpoint ──► llama-swap ──► llama.cpp
+                          ├──► OpenAI-compatible endpoint (llama-swap / Ollama / vLLM / …)
                           │        (contract files in config/ resolve endpoints;
                           │         absent backends disable optional features)
                           └──► state under $XDG_STATE_HOME/pi_context/ (progress,
@@ -254,7 +287,7 @@ Per-feature design docs live next to their code.
 ## Known platform constraints (honest limits)
 
 - pi's footer is one global slot — all footer segments live in one extension.
-- llama-swap serves ONE model at a time; cross-model calls cost a load/unload cycle.
+- Single-resident-model servers (llama-swap) cost a load/unload cycle on cross-model calls.
 - `recall` needs a configured summary endpoint; degrades to full-fidelity search otherwise.
 - Linux + systemd-user + NVIDIA validated; other setups should work but are untested.
 
