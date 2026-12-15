@@ -126,6 +126,19 @@ pattern as above:
 node -e 'const fs=require("fs"),p=process.env.HOME+"/.pi/agent/settings.json";const s=JSON.parse(fs.readFileSync(p,"utf8"));s.defaultProvider="local";s.defaultModel="your-model-id";fs.writeFileSync(p,JSON.stringify(s,null,2)+"\n");'
 ```
 
+### Skills
+
+pi loads every skill it finds (`~/.pi/agent/skills`, `~/.agents/skills`) into every
+session. This stack selects skills per project from a registry instead, so turn native
+loading off — the one-liner only acts if you have no `skills` key yet:
+
+```sh
+node -e 'const fs=require("fs"),p=process.env.HOME+"/.pi/agent/settings.json";const s=JSON.parse(fs.readFileSync(p,"utf8"));if(!("skills"in s))s.skills=["!**"];fs.writeFileSync(p,JSON.stringify(s,null,2)+"\n");'
+```
+
+Adding and selecting skills: [HOWTO.md](HOWTO.md). Anything in `~/.pi/agent/skills` stays
+on in every project; delete the `skills` key to get pi's default back.
+
 ## 6. Kernel venv (optional — auto-built on first use)
 
 The `python` tool bootstraps `$XDG_STATE_HOME/pi_stack/venv` on first use (~1 min).
@@ -135,9 +148,9 @@ To pre-build:
 ./scripts/install.sh --venv
 ```
 
-`install.sh` also redoes §4 and the `SYSTEM.md` step of §5 — safe to re-run. It links
-`$A/SYSTEM.md` to the clone instead of copying it; your §5 copy is kept as
-`SYSTEM.md.bak.*`.
+`install.sh` also redoes §4 and the `SYSTEM.md` and `Skills` steps of §5 — safe to
+re-run. It links `$A/SYSTEM.md` to the clone instead of copying it; your §5 copy is
+kept as `SYSTEM.md.bak.*`.
 
 Or manually:
 
@@ -159,6 +172,10 @@ pi -p --no-session "Use the progress tool: add a step titled 'smoke', then list 
 # a fresh one-shot session injects nothing until a step exists (by design).
 # expect the [TASK STATE] line quoted back — proves extensions load + state injection works
 ```
+
+   If the reply comes from the wrong model: `pi` does not complain when `defaultProvider`
+   in `settings.json` names no provider in `models.json` — it silently uses the first
+   model that has a key. The provider name must be the same in both files (`local` above).
 
 3. Kernel persistence, same session: `x = 41+1`, then `print(x)` must say 42.
    NameError → the venv bootstrap failed (step 6).
@@ -184,6 +201,8 @@ rm -f "$A"/SYSTEM.md.bak.*   # only present if install.sh (§6) swapped the copy
 
 Optional cleanup:
 - Remove the `compaction` key you merged into `settings.json` in step 5 (pi's default resumes).
+- Remove the `skills` key from `settings.json` to get pi's default skill loading back
+  (every skill in `~/.pi/agent/skills` and `~/.agents/skills`, in every session).
 - Delete the clone: `rm -rf ~/.local/share/pi-stack`.
 - Delete the kernel venv: `rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/pi_stack/venv"` (path from step 6).
 - Remove the CLI itself: `npm uninstall -g @earendil-works/pi-coding-agent` — with

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # install.sh — install the pi-context (agent-layer) concern onto this machine.
 #
-#   ./scripts/install.sh            # register the extension package + SYSTEM.md (safe to re-run)
+#   ./scripts/install.sh            # register the extension package + SYSTEM.md + skill loading (safe to re-run)
 #   ./scripts/install.sh --venv     # ALSO pre-build the iKernel venv via uv (optional — pi builds
 #                                   #   it automatically on first kernel use; this just front-loads it)
 #   ./scripts/install.sh --dry-run  # print what would run
 #
-# SCOPE — the agent-layer concern. pi package + SYSTEM.md + kernel venv.
+# SCOPE — the agent-layer concern. pi package + SYSTEM.md + skill-loading switch + kernel venv.
 # Needs no local inference stack and no Plasma; the optional capabilities
 # (dedup, relevance vectors, rerank/summarise, KV slot persistence, LLM
 # session summaries) degrade to OFF when their endpoint is not resolvable —
@@ -74,6 +74,35 @@ fi
 
 step "SYSTEM.md"
 run "link_one '${REPO}/config/pi/SYSTEM.md' '${PI_AGENT_DIR}/SYSTEM.md'"
+
+step "skill loading"
+# pi loads every skill it finds (~/.pi/agent/skills, ~/.agents/skills) into EVERY
+# session. This stack selects skills per project from the ~/.agents/skills registry
+# instead (HOWTO.md), so native loading is switched off here. An existing `skills`
+# key is the user's own decision and is left alone.
+SKILLS_SETTINGS="${PI_AGENT_DIR}/settings.json"
+if [ -f "$SKILLS_SETTINGS" ] && have node; then
+  if [ "$DRY" = 1 ]; then
+    info "dry-run: add \"skills\": [\"!**\"] to $SKILLS_SETTINGS unless a skills key already exists"
+  else
+    SKILLS_RESULT="$(node -e '
+const fs = require("fs"), p = process.argv[1];
+const s = JSON.parse(fs.readFileSync(p, "utf8"));
+if ("skills" in s) { console.log("kept"); process.exit(0); }
+s.skills = ["!**"];
+fs.writeFileSync(p, JSON.stringify(s, null, 2) + "\n");
+console.log("added");
+' "$SKILLS_SETTINGS" 2>/dev/null || true)"
+    case "$SKILLS_RESULT" in
+      added) info "native skill loading off (\"skills\": [\"!**\"]) — skills now come from each project's .skills (HOWTO.md)" ;;
+      kept) info "skills setting already present — left as is" ;;
+      *) warn "could not update $SKILLS_SETTINGS — add \"skills\": [\"!**\"] by hand (INSTALL.md §5)" ;;
+    esac
+    info "to keep one skill on in every project: add \"+~/.agents/skills/<name>\" to that list"
+  fi
+else
+  skip "no settings.json yet — run \`pi install\` first (INSTALL.md §4), then see §5"
+fi
 
 step "endpoint resolution (optional-infra)"
 # Informational: tells the operator which concerns this machine can actually
