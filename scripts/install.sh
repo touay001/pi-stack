@@ -107,8 +107,6 @@ if [ "$DO_VENV" = 1 ]; then
 fi
 
 step "Done"
-echo "  Verify the agent layer:"
-echo "    pi -p --no-session -m <provider>/<model> 'reply ok'"
-echo "  With a local stack installed (concern D), the historical default is:"
-echo "    pi -p --no-session --provider llama-swap --model ornith1.0-35b-nvfp4 'reply ok'"
-echo "  (first run after install loads the model — can take a minute)"
+echo "  Verify the agent layer — INSTALL.md §7 (needs a provider first, see §5 or §8):"
+echo "    pi -p --no-session --model <provider>/<model> 'reply ok'"
+echo "  (the first call may have to load the model — can take a minute)"
