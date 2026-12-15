@@ -2,6 +2,8 @@
 
 ![pi-stack icon](assets/icon.png)
 
+🌐 **Live site & demo videos → https://touay001.github.io/pi-stack-site/**
+
 **Self-hosted AI coding stack.** A pi coding agent + a llama-swap inference backend,
 extended into a reliable coding agent for small-context local models by a virtual-memory
 layer that treats the LLM context window as a cache.
@@ -9,6 +11,60 @@ layer that treats the LLM context window as a cache.
 **Support matrix:** Linux + systemd-user + NVIDIA validated. Any OpenAI-compatible endpoint
 works without the local backend (optional features degrade gracefully). macOS/Windows
 unsupported.
+
+---
+
+## Local models lose the thread. pi-stack doesn't.
+
+Running large models locally means fighting your hardware. VRAM and RAM cap the context
+window long before the model itself is the limit — the KV cache alone can eat tens of
+gigabytes. So local models ship with small contexts, and when a long session fills that
+context, the industry's answer is **compaction**: summarize what happened, throw away the
+transcript, keep going.
+
+That answer doesn't survive contact with real work. After two or three compactions the
+model has summarized its summaries — the original decisions, the exact file contents, the
+error it already fixed — are gone. What's left is a model contradicting itself, re-reading
+files it already read, re-running commands it already ran, and eventually derailing
+completely. Compaction doesn't just cost context. It kills it.
+
+**pi-stack stops treating the transcript as memory.** Decision-relevant state — the live
+plan, what's done, what's next — lives *outside* the transcript in a compact task-state
+buffer (~30 tokens) re-injected before every model call. Compaction can't destroy what
+lives outside the thing being compacted. Nothing is truly discarded: every tool result is
+archived to disk, and a `recall` tool faults detail back into context on demand. The
+result is not a model that survives long sessions — it's a model that **runs hours-long
+sessions without ever running out of context**, because context was never the bottleneck.
+
+Cloud agents don't escape this — they add subscription gates, telemetry, and context that
+vanishes at payment end. pi-stack **fixes the forgetting, not the model**: task state
+survives compaction, reloads, and session death; stale transcript is paged out losslessly
+and recalled on demand; heavy data never enters context; and the model is told — in system
+prompt, task-state blocks, and auto-injected lessons — how to use each mechanism. The
+result: a local model that behaves like a large-context agent for the work that matters.
+
+### Feature highlights
+
+- **Live task-state injection** — the model always knows where the work stands, even
+  after compaction and reloads.
+- **Compaction, rebuilt** — grounded in the live plan, not guessed from a degrading
+  transcript; anti-ghost hardening kills post-compaction reset loops.
+- **Recall** — a three-tier memory hierarchy (context → archive → session JSONL):
+  compacted detail is searched and faulted back in, not guessed.
+- **Persistent kernel & context store** — datasets stay resident in RAM; only summaries
+  enter context. Your context window stops being your database.
+- **Cross-session memory** — a session summariser archives detail at close; future
+  sessions resume with full fidelity. Project knowledge stops dying with the terminal.
+- **Learning loop** — lessons from failures are stored and re-injected when the
+  situation matches. The stack gets better at *your* codebase over time.
+- **Layered compression & loop mitigation** — lean context turn after turn, with the
+  pattern-completion fuel for small-model loops designed out.
+- **Any OpenAI-compatible endpoint** — llama-swap for dynamic local routing, or your
+  cloud provider. Local-first is a choice, not a requirement.
+- **One-command install, local-first, Apache-2.0** — `pi install .`, zero telemetry,
+  514 passing tests.
+
+The details of each mechanism follow below.
 
 > **Install steps → [INSTALL.md](INSTALL.md)** (no features described there — installation only).
 
@@ -34,23 +90,6 @@ IPython kernel      = RAM           session-lived python, survives compaction/re
 offload ledger      = SSD paging    full-fidelity archive, recall() by keyword
 session JSONL       = cold store    lossless, never in the hot path
 ```
-
-## Why pi-stack exists
-
-Cloud agents are subscription-gated, telemetry-bound, and their context vanishes at
-subscription end. Self-hosting gives you control — but a small-context local model fails as
-a coding agent for a different reason than a large one: it **forgets**. Context compaction
-deletes in-flight work; long sessions lose the thread; re-reading files burns the window.
-
-pi-stack fixes the forgetting, not the model:
-
-- task state survives compaction, reloads, and session death;
-- stale transcript is paged out losslessly and recalled on demand;
-- heavy data never enters context (kernel + context store hold it in RAM);
-- the model is told — in system prompt, in task-state blocks, and in auto-injected lessons —
-  how to use each of those mechanisms.
-
-Result: a local model that behaves like a large-context agent for the work that matters.
 
 ---
 
