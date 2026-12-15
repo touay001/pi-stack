@@ -43,6 +43,10 @@ export function projectSkills(pi: ExtensionAPI): void {
 	let selected: SkillEntry[] = [];
 	/** Cache-buster: `skills reload` recomputes so edits apply without restart. */
 	let generation = 0;
+	/** In-flight resolution. The context hook awaits it, so the first request of a
+	 *  session — notably `pi -p`, which fires before the async session_start work has
+	 *  finished — already carries the selection instead of going out without it. */
+	let pending: Promise<void> | null = null;
 
 	// details: undefined satisfies AgentToolResult<unknown> (required field in
 	// current pi typings — the older extensions' `done()` helpers predate it).
@@ -80,16 +84,28 @@ export function projectSkills(pi: ExtensionAPI): void {
 		}
 	}
 
+	/** Run a resolution and remember it so the context hook can wait for it. */
+	function resolveNow(): Promise<void> {
+		const p = compute();
+		pending = p;
+		const forget = () => {
+			if (pending === p) pending = null;
+		};
+		void p.then(forget, forget);
+		return p;
+	}
+
 	pi.on("session_start", (_event, ctx) => {
 		captureCtx(ctx);
 		block = "";
 		selected = [];
-		void compute(); // async — don't block startup on 264 frontmatter reads
+		void resolveNow(); // async — don't block startup on 264 frontmatter reads
 	});
 
 	// Ephemeral custom message (namespaced; display:false keeps it out of the
 	// TUI transcript; emitContext clones, so this never accumulates).
-	pi.on("context", (event) => {
+	pi.on("context", async (event) => {
+		if (pending) await pending; // first request: never outrun the session_start resolution
 		if (!block) return;
 		const cleaned = event.messages.filter((m) => (m as { customType?: string }).customType !== "pi-stack.project_skills");
 		cleaned.push({
@@ -158,7 +174,7 @@ export function projectSkills(pi: ExtensionAPI): void {
 					}
 
 					case "reload": {
-						await compute();
+						await resolveNow();
 						if (!block) return done("No skills selected — .skills is absent, empty, or resolved to nothing.");
 						return done(
 							`[PROJECT SKILLS] reloaded: ${selected.length} skill(s), ≈${estimateTokens(selected)} tokens. ` +
@@ -182,7 +198,7 @@ export function projectSkills(pi: ExtensionAPI): void {
 		handler: async (_args, ctx) => {
 			captureCtx(ctx);
 			if (!cwd) cwd = process.cwd();
-			if (!block) await compute();
+			if (!block) await resolveNow();
 			if (!block) {
 				ctx.ui.notify(`No .skills selection in ${cwd} — create one: @profile / name / glob / !pattern lines`, "info");
 				return;
