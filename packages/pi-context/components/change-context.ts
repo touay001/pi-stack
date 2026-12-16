@@ -23,6 +23,7 @@
  *   /cc restore <label>      Restore previously saved slot state
  *   /cc resume <label>       Restore + re-inject the saved task context into a live pi
  *                            session (KV prefill back AND pending steps visible again)
+ *   /cc suggest              Rank saved slots by relevance (recency/project/pending/habit)
  *
  * Integration note: this is the mid-session capture point for KV persistence. It must
  * be run while work is in flight — at process exit llama-server has already lost slot
@@ -37,6 +38,13 @@ import fs from "fs/promises";
 import os from "os";
 import path from "path";
 import { infraPortWindow, infraUpstreamUrl } from "@pi-context/core/lib/optional-infra.js";
+import {
+  rankSlots,
+  shouldSuggest,
+  formatSuggestion,
+  formatRankedLine,
+  type SlotMeta,
+} from "./kv-attention.js";
 
 // --- Configuration defaults ---
 
@@ -125,6 +133,10 @@ interface SessionTag {
   cwd?: string;
   session_id?: string;
   pending_steps?: string[];
+  /** KV attention manager: how many times this slot has been restored. */
+  restore_count?: number;
+  /** KV attention manager: last restore time (ms epoch). */
+  last_restored?: number;
 }
 type SessionTags = Record<string, SessionTag>;
 
@@ -158,6 +170,38 @@ async function saveSessionTag(tag: SessionTag): Promise<void> {
   const keys = Object.keys(tags).sort((a, b) => (tags[b].timestamp ?? 0) - (tags[a].timestamp ?? 0));
   for (const k of keys.slice(100)) delete tags[k];
   await fs.writeFile(CC_SESSIONS_FILE, JSON.stringify(tags, null, 2), "utf-8");
+}
+
+// --- KV attention manager: join manifest + tags, track restores ---
+
+/** Join the manifest and session tags into SlotMeta[] for relevance ranking. */
+async function buildSlotMetas(): Promise<{ manifest: Manifest; tags: SessionTags; metas: SlotMeta[] }> {
+  const manifest = await loadManifest();
+  const tags = await loadSessionTags();
+  const metas: SlotMeta[] = Object.keys(manifest).map((label) => {
+    const tag = tags[label];
+    return {
+      label,
+      timestamp: manifest[label].timestamp,
+      cwd: tag?.cwd,
+      pendingSteps: tag?.pending_steps?.length ?? 0,
+      restoreCount: tag?.restore_count ?? 0,
+      lastRestored: tag?.last_restored,
+    };
+  });
+  return { manifest, tags, metas };
+}
+
+/** KV attention manager: record that a slot was just restored (habit signal). */
+async function recordRestore(label: string): Promise<void> {
+  try {
+    const tags = await loadSessionTags();
+    const tag = tags[label];
+    if (!tag) return; // standalone save with no tag — nothing to track
+    tag.restore_count = (tag.restore_count ?? 0) + 1;
+    tag.last_restored = Date.now();
+    await fs.writeFile(CC_SESSIONS_FILE, JSON.stringify(tags, null, 2), "utf-8");
+  } catch { /* best effort */ }
 }
 
 /** Pending (non-done) step titles from a progress mirror file; [] when absent/corrupt. */
@@ -343,26 +387,27 @@ async function handleSave(ctx: ExtensionCommandContext, args: string[]): Promise
 }
 
 async function handleList(ctx: ExtensionCommandContext): Promise<void> {
-  const manifest = await loadManifest();
-  const entries = Object.entries(manifest)
-    .map(([key, val]) => ({ key, ...val }))
-    .sort((a, b) => b.timestamp - a.timestamp);
+  const { manifest, metas } = await buildSlotMetas();
+  const entries = Object.entries(manifest);
 
   if (entries.length === 0) {
     ctx.ui.notify("No saved contexts yet. Use `/cc <label>` first.");
     return;
   }
 
-  const totalBytes = entries.reduce((sum, e) => sum + (e.sizeBytes ?? 0), 0);
-  const lines = entries.map((entry) => {
-    const date = new Date(entry.timestamp).toLocaleString();
-    const sizeStr = entry.sizeBytes != null ? formatBytes(entry.sizeBytes) : "?";
-    return `  • ${entry.key.padEnd(24)} ${sizeStr.padStart(8)} ${date}`;
+  const ranked = rankSlots(metas, liveCwd || process.cwd());
+  const totalBytes = entries.reduce((sum, [, e]) => sum + (e.sizeBytes ?? 0), 0);
+  const lines = ranked.map((slot, i) => {
+    const sizeBytes = manifest[slot.label]?.sizeBytes;
+    const sizeStr = sizeBytes != null ? formatBytes(sizeBytes) : "?";
+    const pct = String(Math.round(slot.score * 100)).padStart(3);
+    const star = i === 0 ? "★" : " ";
+    return `  ${star} ${slot.label.padEnd(24)} ${pct}% ${sizeStr.padStart(8)}  ${slot.reasons.join(" · ")}`;
   });
 
   ctx.ui.notify(
     [
-      `Saved contexts (${Object.keys(entries).length}):`,
+      `Saved contexts (${entries.length}) — ranked by relevance:`,
       ...lines,
       `Total: ${formatBytes(totalBytes)}`,
     ].join("\n"),
@@ -397,6 +442,9 @@ async function handleRestore(ctx: ExtensionCommandContext, args: string[], injec
     return;
   }
 
+  // KV attention manager: track this restore so future rankings know the slot matters.
+  await recordRestore(label);
+
   // /cc resume: queue the saved task context for one-shot injection next turn.
   if (inject) {
     try {
@@ -413,14 +461,37 @@ async function handleRestore(ctx: ExtensionCommandContext, args: string[], injec
   );
 }
 
+async function handleSuggest(ctx: ExtensionCommandContext): Promise<void> {
+  const { metas } = await buildSlotMetas();
+  if (metas.length === 0) {
+    ctx.ui.notify("No saved contexts yet. Use `/cc <label>` first.");
+    return;
+  }
+  const ranked = rankSlots(metas, liveCwd || process.cwd());
+  const lines = ranked.map((slot, i) => formatRankedLine(slot, i));
+  ctx.ui.notify(
+    [`Relevance ranking (cwd: ${liveCwd || process.cwd()}):`, ...lines].join("\n"),
+    "info",
+  );
+}
+
 // --- Plugin entry point ---
 
 export function changeContext(pi: ExtensionAPI): void {
   // Capture live session identity from event contexts (same pattern as
   // session-summariser) — used by the save-time tagging below.
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", async (_event, ctx) => {
     captureIdentity(ctx);
     ccInjectionBlock = null;
+    // KV attention manager: surface a waiting slot from this project, if any.
+    // Silent unless the top slot is same-project AND carries in-flight work.
+    try {
+      const { metas } = await buildSlotMetas();
+      const ranked = rankSlots(metas, liveCwd || process.cwd());
+      if (shouldSuggest(ranked[0], metas)) {
+        ctx.ui.notify(formatSuggestion(ranked[0]), "info");
+      }
+    } catch { /* never break session start over a suggestion */ }
   });
 
   // One-shot injection for `/cc resume`: on the next context emission after a restore,
@@ -441,7 +512,7 @@ export function changeContext(pi: ExtensionAPI): void {
 
   pi.registerCommand("cc", {
     description:
-      "Change context — save current slot and start fresh (requires llama-swap)",
+      "Change context — save/restore KV slots, ranked by relevance (requires llama-swap)",
     handler: async (_args, ctx) => {
       // Guard against interrupting streaming work
       if (!ctx.isIdle()) {
@@ -456,7 +527,7 @@ export function changeContext(pi: ExtensionAPI): void {
       // A bare label (/cc math) must NOT match any subcommand name,
       // otherwise users lose the ability to save under names like
       // "list", "restore", etc. We check membership explicitly.
-      const KNOWN_SUBCOMMANDS = new Set(["switch", "list", "restore", "resume"]);
+      const KNOWN_SUBCOMMANDS = new Set(["switch", "list", "restore", "resume", "suggest"]);
       const tokens = (_args ?? "").trim().split(/\s+/);
       const head = tokens[0]?.toLowerCase();
 
@@ -479,6 +550,9 @@ export function changeContext(pi: ExtensionAPI): void {
         case "resume":
           // Restore KV state AND re-inject the saved task context (progress steps).
           await handleRestore(ctx, tokens.slice(1), true);
+          break;
+        case "suggest":
+          await handleSuggest(ctx);
           break;
       }
     },

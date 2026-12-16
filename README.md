@@ -62,7 +62,7 @@ result: a local model that behaves like a large-context agent for the work that 
 - **Any OpenAI-compatible endpoint** — llama.cpp/llama-swap, Ollama, or vLLM locally, or
   your cloud provider. Local-first is a choice, not a requirement.
 - **One-command install, local-first, Apache-2.0** — `pi install .`, zero telemetry,
-  514 passing tests.
+  532 passing tests.
 
 The details of each mechanism follow below.
 
@@ -190,8 +190,12 @@ read slices, and a 2 GB file costs context only for the slice actually examined.
 ### 10. Quality-of-life extensions
 - **Path rewrite** — case-insensitive path resolution (fixes README.md-style casing bugs
   transparently). **Why:** agents that hallucinate path casing fail silently.
-- **`/cc` KV-slot save/restore** — seconds → milliseconds when returning to an interrupted
-  conversation. **Why:** cold KV rebuild is the dominant resume cost on local backends.
+- **`/cc` KV-slot save/restore + attention manager** — seconds → milliseconds when returning to
+  an interrupted conversation; saved slots are ranked by relevance (recency · project match ·
+  in-flight work · restore habit) via `/cc suggest`, and a session in the same project with
+  unfinished KV context gets a silent one-line nudge on start. **Why:** cold KV rebuild is the
+  dominant resume cost on local backends — and with many saved slots, "which one do I resume?"
+  needs an answer, not a scroll through `/cc list`.
 - **`/clear` with resumable history** — starts a new session while keeping the old one
   searchable via `sessions`. **Why:** "clear context" shouldn't mean "lose history".
 - **Live footer** — tok/s, compaction counter, context gauge (turns green→red at
