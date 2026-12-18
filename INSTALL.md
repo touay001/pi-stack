@@ -6,6 +6,8 @@ dependencies. No GPU, model weights, or inference backend required.
 **Support matrix:** Linux + systemd-user + NVIDIA validated; any OpenAI-compatible
 endpoint works without the local backend; Windows 11 validated (§11); macOS untested.
 
+**Windows users: jump to §11** — self-contained walkthrough; §1–§10 assume Linux/macOS.
+
 ---
 
 ## 1. Install dependencies
@@ -234,35 +236,48 @@ array in `settings.json`) — several registrations means the extension loads
 several times. And `rm -f "$A/SYSTEM.md"` before copying the new one: a leftover
 dangling symlink (e.g. pointing into a deleted repo path) makes `cp` fail.
 
-## 11. Windows (validated on Windows 11)
+## 11. Install on Windows (validated on Windows 11)
 
-The stack runs natively on Windows 11 with Node 24+; only the steps below differ from
-the Unix flow. Validated in a KVM guest (Win11 Enterprise 26H2); a bare-metal install
-follows the same steps.
+Self-contained walkthrough — PowerShell, Windows 11 + Node 24+. Validated in a KVM
+guest (Win11 Enterprise 26H2); bare metal is the same. Steps mirror §1–§8; the
+differences are called out inline.
 
-- **Dependencies:** `winget install OpenJS.NodeJS.LTS git` (or nvm-windows:
-  `nvm install 24`). Python is optional — only the kernel venv (§7) needs it, and it
-  bootstraps cross-platform.
-- **`pi` not found after §2?** npm's global prefix on Windows is `%APPDATA%\npm` —
-  add it to `Path` (or reinstall Node with "Add to PATH" checked) and open a new shell.
-- **Extension dependencies (required):** the root install does not link the
-  `@pi-context/core` file: dependencies. Run it inside each package that declares one:
+**W1 — Dependencies.** `winget install OpenJS.NodeJS.LTS git` (or nvm-windows:
+`nvm install 24`). Python is optional — only the kernel venv (§7) needs it, and it
+bootstraps cross-platform (`python`, not `python3`).
 
-  ```powershell
-  cd <repo>\packages\pi-context; npm install
-  cd <repo>\packages\kernel;    npm install
-  ```
+**W2 — pi CLI.** `npm install -g @earendil-works/pi-coding-agent`, then `pi --version`.
+`pi` not recognized? npm's global prefix on Windows is `%APPDATA%\npm` — add it to
+`Path` and open a new shell. If PowerShell refuses the shim ("running scripts is
+disabled on this system"): `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
 
-  Without this, every extension fails to load with `Cannot find module
-  '@pi-context/core/...'` (the Linux `npm ci` flow in §5 masks this; on Windows it
-  bites).
-- **PowerShell blocks scripts** ("running scripts is disabled on this system"):
-  `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, then re-run.
-- **Config paths:** the agent dir is `%USERPROFILE%\.pi\agent` (`A` in this doc) —
-  same file names (`SYSTEM.md`, `settings.json`, `models.json`), Windows paths.
-- **VM guests:** for SPICE/KVM guests install the virtio-win guest tools (QXL/viogpu
-  display driver + spice-vdagent) or the resolution stays locked at a basic mode and
-  clipboard sharing is off.
+**W3 — Get the repo.** `git clone https://github.com/touay001/pi-stack $HOME\.local\share\pi-stack`
+(any path works), then `cd` into it.
+
+**W4 — Register + dependencies.** `pi install .`, then `npm ci` in the clone — and
+`npm install` inside `packages\pi-context` and `packages\kernel`: the `@pi-context/core`
+file: dependencies are installed per package, and without this every extension fails
+to load with `Cannot find module '@pi-context/core/...'`.
+
+**W5 — Wire the config files.** Agent dir: `$A = "$env:USERPROFILE\.pi\agent"`. Copy
+`SYSTEM.md` there (§6). Merge `compaction.enabled=false` into `$A\settings.json`
+(keep the `packages` entry `pi install` wrote) — PowerShell-native, no JSON pasting
+(the §6 node one-liner assumes `$HOME`, which Windows doesn't set):
+
+```powershell
+$s = Get-Content "$A\settings.json" -Raw | ConvertFrom-Json
+$s.compaction = [pscustomobject]@{ enabled = $false }
+$s | ConvertTo-Json -Depth 10 | Set-Content "$A\settings.json"
+```
+
+Set `defaultProvider`/`defaultModel` the same way, and create `$A\models.json` per
+§6 *Provider*.
+
+**W6 — Verify.** §8's checks in a fresh PowerShell: `pi list` (one source, no
+duplicates), the progress-tool smoke test, kernel `x = 41+1` → 42.
+
+**VM guests:** install the virtio-win guest tools (display driver + spice-vdagent) or
+the resolution stays locked at a basic mode and clipboard sharing is off.
 
 ---
 
