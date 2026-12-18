@@ -32,3 +32,6 @@ kernel-ipc-*
 # machine-local generated config (models projection / install-time packages)
 config/pi/models.json
 config/pi/settings.json
+
+# local artifact, not for repo
+offload-flow.html
