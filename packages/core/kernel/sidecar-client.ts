@@ -62,18 +62,29 @@ const HERE = (() => {
 export function resolveVenvDir(): string {
 	const base = process.env.XDG_STATE_HOME && process.env.XDG_STATE_HOME.trim() !== ""
 		? process.env.XDG_STATE_HOME
-		: (process.env.HOME || "/") + "/.local/state";
+		: join(homedir(), ".local", "state");
 	return join(base, "pi_stack", "venv");
+}
+
+/**
+ * Interpreter inside a venv dir — bin/python on POSIX, Scripts/python.exe on
+ * Windows (both `uv venv` and `python -m venv` lay out that way). Owned here
+ * so bootstrap/migrate/spawn can never disagree about where python lives.
+ */
+export function venvPython(venvDir: string): string {
+	return process.platform === "win32"
+		? join(venvDir, "Scripts", "python.exe")
+		: join(venvDir, "bin", "python");
 }
 
 // Back-compat const for any caller that reads VENV_DIR as a plain string.
 export const VENV_DIR = resolveVenvDir();
-export const VENV_PY = join(VENV_DIR, "bin", "python");
+export const VENV_PY = venvPython(VENV_DIR);
 
 /**
  * Parameterized core of migrateLegacyVenv — exported for tests. Moves
  * `legacy` to `target` unless a staged venv already occupies `target`
- * (bin/python present) — in which case BOTH are left untouched: overwriting
+ * (venv interpreter present) — in which case BOTH are left untouched: overwriting
  * a staged venv through the cross-device cp fallback union-merges two venvs
  * into a corrupt hybrid (duplicate dists, mismatched site-packages), which
  * is strictly worse than leaving the regenerable legacy copy in place.
@@ -83,7 +94,7 @@ export async function migrateLegacyVenvAt(
 	target: string,
 ): Promise<"moved" | "skipped-absent" | "skipped-staged"> {
 	if (!existsSync(legacy)) return "skipped-absent"; // already out of package — nothing to migrate
-	if (existsSync(join(target, "bin", "python"))) {
+	if (existsSync(venvPython(target))) {
 		log.warn("[kernel] staged venv already present — leaving legacy in-package venv in place:", legacy);
 		return "skipped-staged";
 	}
@@ -306,10 +317,12 @@ export async function bootstrapVenv(notify?: (msg: string) => void): Promise<voi
 	log.error("[kernel] first use: bootstrapping venv at", VENV_DIR);
 	say("[python tool] First use: creating the kernel venv (~1 min, one-time).");
 
+	// `python3` does not exist on Windows — the launcher there is `python`.
+	const pyLauncher = process.platform === "win32" ? "python" : "python3";
 	const tries: Array<[string, string[], boolean]> = [
 		["uv", ["venv", VENV_DIR], true],
 		["uv", ["venv", "--python", "3.12", VENV_DIR], true],
-		["python3", ["-m", "venv", VENV_DIR], false],
+		[pyLauncher, ["-m", "venv", VENV_DIR], false],
 	];
 	let lastErr = "no attempt ran";
 	for (const [cmd, base, isUv] of tries) {

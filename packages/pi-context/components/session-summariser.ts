@@ -85,7 +85,7 @@ export function sessionSummariser(pi: ExtensionAPI): void {
 	/** KV contexts (/cc) tagged for this project — one priming line, "" when none. */
 	function renderCcAvailability(projectCwd: string): string {
 		try {
-			const home = process.env.HOME ?? "";
+			const home = process.env.HOME || process.env.USERPROFILE || "";
 			if (!home || !projectCwd) return "";
 			const tags = JSON.parse(readFileSync(path.join(home, ".pi", "data", "cc-sessions.json"), "utf8")) as Record<string, { timestamp?: number; cwd?: string; pending_steps?: unknown }>;
 			const entries = Object.entries(tags)

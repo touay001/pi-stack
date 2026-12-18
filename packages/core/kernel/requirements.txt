@@ -10,3 +10,8 @@ dill>=0.3.7
 # documented behavior assumes both (live-verified: pandas 3.0.5, pyarrow 25).
 pandas>=2.2
 pyarrow>=15
+# Windows process handling in sidecar.py (pid liveness/ppid, orphan sweep,
+# interrupt fallback). POSIX paths keep using /proc + os.kill; psutil is
+# already pulled in by jupyter_client — listed here so the dependency is
+# explicit and version-floored.
+psutil>=5.9

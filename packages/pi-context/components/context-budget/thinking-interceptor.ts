@@ -417,11 +417,15 @@ export function registerThinkingInterceptor(
 	const tcfg = cfg.thinkingInterceptor;
 	if (!tcfg?.enabled) return;
 
+	log.info("[thinking-interceptor] handler registered on message_end");
+
 	pi.on("message_end", async (event, ctx) => {
 		try {
 			// Provider gate — missing model info means we cannot prove "local",
 			// and an unproved provider must never get rewritten thinking.
-			if (!isLocalModelProvider(ctx?.model)) return undefined;
+			const isLocal = isLocalModelProvider(ctx?.model);
+			log.info(`[thinking-interceptor] gate: provider=${ctx?.model?.provider ?? "none"} local=${isLocal}`);
+			if (!isLocal) return undefined;
 			const sessionId = ctx?.sessionManager?.getSessionId?.() ?? null;
 			const rewrite = await interceptThinking(event?.message, sessionId, tcfg, deps);
 			return rewrite ? { message: rewrite.message } : undefined;

@@ -5,6 +5,7 @@
  */
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 // ─── Data model ─────────────────────────────────────────────────────────────
@@ -52,7 +53,10 @@ const LIST_LINE_CAP = 120;
 // ─── Storage paths (XDG) ────────────────────────────────────────────────────
 
 export function learningRoot(env: NodeJS.ProcessEnv = process.env): string {
-	const base = env.XDG_STATE_HOME && env.XDG_STATE_HOME.trim() !== "" ? env.XDG_STATE_HOME : `${env.HOME || "/"}/.local/state`;
+	// HOME when set (tests inject it); homedir() honours USERPROFILE on Windows,
+	// where HOME is POSIX-only.
+	const home = env.HOME || homedir();
+	const base = env.XDG_STATE_HOME && env.XDG_STATE_HOME.trim() !== "" ? env.XDG_STATE_HOME : join(home, ".local", "state");
 	return join(base, "pi_stack", "learning");
 }
 

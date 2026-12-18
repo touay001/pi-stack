@@ -3,7 +3,7 @@
  *
  * No-op by default. Enable with PI_STACK_CB_LOG=1 to append every
  * [context-budget] / [budget-manager] / [janitor] / [dedup] / [kernel]
- * message to /tmp/pi-stack.log with ISO timestamps, so a long session's
+ * message to <tmpdir>/pi-stack.log with ISO timestamps, so a long session's
  * state transitions, layer activations, floor-bound entry, auto-compact
  * firings and kernel lifecycle events can be tailed in real time:
  *
@@ -20,9 +20,12 @@
  */
 
 import * as fs from "node:fs";
+import * as os from "node:os";
+import { join } from "node:path";
 
 const SINK_ENABLED = process.env.PI_STACK_CB_LOG === "1";
-const LOG_FILE = "/tmp/pi-stack.log";
+// os.tmpdir() — /tmp on POSIX, %TEMP% on Windows (where "/tmp" does not exist).
+const LOG_FILE = join(os.tmpdir(), "pi-stack.log");
 
 function append(level: string, msg?: unknown): void {
 	if (!SINK_ENABLED || msg === undefined) return;

@@ -50,6 +50,8 @@ from pathlib import Path
 
 from jupyter_client import KernelManager
 
+IS_WINDOWS = os.name == "nt"
+
 READY_TIMEOUT = 30.0        # kernel_info handshake budget
 INTERRUPT_GRACE = 15.0      # how long to wait for idle after an interrupt
 POLL = 0.1                  # channel poll slice
@@ -482,6 +484,12 @@ def km_kernel_pid(km: KernelManager | None) -> int | None:
 
 
 def pid_alive(pid: int) -> bool:
+    if IS_WINDOWS:
+        # os.kill(pid, 0) is NOT a liveness probe on Windows — CPython
+        # emulates unlisted signals there via TerminateProcess, so signal 0
+        # would KILL the target. psutil.pid_exists is the safe check.
+        import psutil
+        return psutil.pid_exists(pid)
     try:
         os.kill(pid, 0)
         return True
@@ -490,8 +498,15 @@ def pid_alive(pid: int) -> bool:
 
 
 def pid_ppid(pid: int) -> int | None:
-    """Parent pid via /proc — field 4 of stat, parsed after the comm field
-    (comm may contain spaces/parens, so split after the last ')')."""
+    """Parent pid — /proc on POSIX (field 4 of stat, parsed after the comm
+    field; comm may contain spaces/parens, so split after the last ')'),
+    psutil on Windows (no /proc there)."""
+    if IS_WINDOWS:
+        import psutil
+        try:
+            return psutil.Process(pid).ppid()
+        except psutil.Error:
+            return None
     try:
         data = Path(f"/proc/{pid}/stat").read_text()
         return int(data[data.rindex(")") + 1:].split()[1])
@@ -509,8 +524,19 @@ def sweep_stale_kernel(outdir: Path) -> None:
         return
     if pid_alive(pid):
         ppid = pid_ppid(pid)
-        if ppid is None or ppid == 1:
-            os.kill(pid, signal.SIGKILL)
+        # Orphan = reparented to init (POSIX), or parent gone/uninspectable.
+        # Windows does not reparent — a dead parent leaves a STALE ppid — so
+        # there "ppid not alive" also marks orphaned.
+        orphan = ppid is None or ppid == 1 or (IS_WINDOWS and not pid_alive(ppid))
+        if orphan:
+            if IS_WINDOWS:
+                import psutil
+                try:
+                    psutil.Process(pid).terminate()
+                except psutil.Error:
+                    pass
+            else:
+                os.kill(pid, signal.SIGKILL)
             log(f"swept orphaned kernel pid {pid}")
     pid_file.unlink(missing_ok=True)
 
@@ -539,7 +565,11 @@ class Sidecar:
     def boot(self) -> None:
         log(f"booting python3 kernel (cwd={self.cwd})")
         self.km = KernelManager(kernel_name="python3")
-        self.km.transport = "ipc"
+        if not IS_WINDOWS:
+            # libzmq's IPC transport is POSIX-only; on Windows keep
+            # jupyter_client's default (tcp over localhost) — equivalent for
+            # a kernel on the same machine.
+            self.km.transport = "ipc"
         try:
             self.km.start_kernel(cwd=self.cwd)
         except TypeError:  # older jupyter_client without cwd kwarg
@@ -585,6 +615,24 @@ class Sidecar:
         proc = getattr(prov, "process", None)
         if proc is None:
             raise RuntimeError("no kernel process")
+        if IS_WINDOWS:
+            # jupyter_client's launcher starts the kernel with
+            # CREATE_NEW_PROCESS_GROUP on Windows, so CTRL_BREAK_EVENT
+            # reaches it (ipykernel maps the console break to
+            # KeyboardInterrupt). CTRL_C_EVENT is the fallback; if neither
+            # lands, terminate hard — run_code then reports the kernel dead.
+            for sig in (signal.CTRL_BREAK_EVENT, signal.CTRL_C_EVENT):
+                try:
+                    os.kill(proc.pid, sig)
+                    return
+                except OSError:
+                    pass
+            import psutil
+            try:
+                psutil.Process(proc.pid).terminate()
+            except psutil.Error:
+                pass
+            return
         pgid = getattr(prov, "pgid", None)
         if pgid and hasattr(os, "killpg"):
             try:

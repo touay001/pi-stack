@@ -63,6 +63,7 @@ export const UNTRACKED_MSG = "\u0000untracked";
 // crypto and fs are only needed for specific functions (hashing, archival)
 import { createHash } from "crypto";
 import * as fs from "fs";
+import * as os from "os";
 import * as pathModule from "path";
 
 export function safeSessionKey(sessionId: string): string {
@@ -468,7 +469,7 @@ function serializeForLedger(m: AgentMessage, onBlob?: (data: string) => string):
 export function resolveOffloadDir(): string {
     const base = process.env.XDG_STATE_HOME && process.env.XDG_STATE_HOME.trim() !== ""
         ? process.env.XDG_STATE_HOME
-        : (process.env.HOME || "/") + "/.local/state";
+        : pathModule.join(os.homedir(), ".local", "state");
     return pathModule.join(base, "pi_stack", "offload");
 }
 
