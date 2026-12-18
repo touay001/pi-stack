@@ -4,7 +4,7 @@ Installs the **agent layer only**: the pi CLI + this repo's extension package + 
 dependencies. No GPU, model weights, or inference backend required.
 
 **Support matrix:** Linux + systemd-user + NVIDIA validated; any OpenAI-compatible
-endpoint works without the local backend; macOS/Windows unsupported.
+endpoint works without the local backend; Windows 11 validated (§11); macOS untested.
 
 ---
 
@@ -233,6 +233,36 @@ installs must go (`pi uninstall .` from each old folder, or prune the `packages`
 array in `settings.json`) — several registrations means the extension loads
 several times. And `rm -f "$A/SYSTEM.md"` before copying the new one: a leftover
 dangling symlink (e.g. pointing into a deleted repo path) makes `cp` fail.
+
+## 11. Windows (validated on Windows 11)
+
+The stack runs natively on Windows 11 with Node 24+; only the steps below differ from
+the Unix flow. Validated in a KVM guest (Win11 Enterprise 26H2); a bare-metal install
+follows the same steps.
+
+- **Dependencies:** `winget install OpenJS.NodeJS.LTS git` (or nvm-windows:
+  `nvm install 24`). Python is optional — only the kernel venv (§7) needs it, and it
+  bootstraps cross-platform.
+- **`pi` not found after §2?** npm's global prefix on Windows is `%APPDATA%\npm` —
+  add it to `Path` (or reinstall Node with "Add to PATH" checked) and open a new shell.
+- **Extension dependencies (required):** the root install does not link the
+  `@pi-context/core` file: dependencies. Run it inside each package that declares one:
+
+  ```powershell
+  cd <repo>\packages\pi-context; npm install
+  cd <repo>\packages\kernel;    npm install
+  ```
+
+  Without this, every extension fails to load with `Cannot find module
+  '@pi-context/core/...'` (the Linux `npm ci` flow in §5 masks this; on Windows it
+  bites).
+- **PowerShell blocks scripts** ("running scripts is disabled on this system"):
+  `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`, then re-run.
+- **Config paths:** the agent dir is `%USERPROFILE%\.pi\agent` (`A` in this doc) —
+  same file names (`SYSTEM.md`, `settings.json`, `models.json`), Windows paths.
+- **VM guests:** for SPICE/KVM guests install the virtio-win guest tools (QXL/viogpu
+  display driver + spice-vdagent) or the resolution stays locked at a basic mode and
+  clipboard sharing is off.
 
 ---
 

@@ -9,8 +9,8 @@ extended into a reliable coding agent for small-context local models by a virtua
 layer that treats the LLM context window as a cache.
 
 **Support matrix:** Linux + systemd-user + NVIDIA validated. Any OpenAI-compatible endpoint
-works without the local backend (optional features degrade gracefully). macOS/Windows
-currently unsupported.
+works without the local backend (optional features degrade gracefully). Windows 11
+validated (see INSTALL.md §11); macOS untested.
 
 ---
 
@@ -293,7 +293,7 @@ Per-feature design docs live next to their code.
 - pi's footer is one global slot — all footer segments live in one extension.
 - Single-resident-model servers (llama-swap) cost a load/unload cycle on cross-model calls.
 - `recall` needs a configured summary endpoint; degrades to full-fidelity search otherwise.
-- Linux + systemd-user + NVIDIA validated; other setups should work but are untested.
+- Linux + systemd-user + NVIDIA validated; Windows 11 validated; macOS untested.
 
 ## Install
 
