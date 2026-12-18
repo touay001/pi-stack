@@ -6,7 +6,7 @@ dependencies. No GPU, model weights, or inference backend required.
 **Support matrix:** Linux + systemd-user + NVIDIA validated; any OpenAI-compatible
 endpoint works without the local backend; Windows 11 validated (§11); macOS untested.
 
-**Windows users: jump to §11** — self-contained walkthrough; §1–§10 assume Linux/macOS.
+**Per OS:** Linux → §1–§10 (default flow) · Windows → §11 (walkthrough) · macOS → §12 (untested).
 
 ---
 
@@ -278,6 +278,23 @@ duplicates), the progress-tool smoke test, kernel `x = 41+1` → 42.
 
 **VM guests:** install the virtio-win guest tools (display driver + spice-vdagent) or
 the resolution stays locked at a basic mode and clipboard sharing is off.
+
+## 12. Install on macOS (untested)
+
+> **Status: untested — no Mac hardware in the dev environment.** The stack is pure
+> Node.js + POSIX shell, so §1–§10 should work as-is; everything below is
+> best-effort guidance, not verified. Feedback welcome.
+
+- **Dependencies:** `brew install node@24 python uv git` (or nvm) — the §1 block
+  already lists the brew form.
+- **npm global prefix:** Homebrew Node installs into a brew-owned prefix
+  (`/opt/homebrew` on Apple Silicon, `/usr/local` on Intel) already on PATH — no
+  sudo needed. §2's EACCES detour is a distro-Node problem only; nvm works too.
+- **Shell:** §1–§10 use POSIX sh; zsh (macOS default) runs them unchanged. Agent dir
+  is `~/.pi/agent` — identical to Linux, §6 commands work as written.
+- **No systemd, no NVIDIA:** systemd-user services and CUDA builds (see "Not covered
+  here") don't apply. The agent layer works without them; for a local model use
+  Ollama or llama.cpp (Metal) listed in `models.json`, or a cloud provider (§3).
 
 ---
 
