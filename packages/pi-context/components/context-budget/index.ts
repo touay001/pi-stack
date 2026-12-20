@@ -1230,7 +1230,7 @@ export function contextBudget(pi: PiExtensionApi): void {
 						}
 					}
 
-					const offloadT0 = Date.now();
+					const offloadT0 = performance.now();
 					const offload = offloadStaleTurns(
 						workingMessages,
 						sessionId,
@@ -1256,7 +1256,7 @@ export function contextBudget(pi: PiExtensionApi): void {
 						tokensSaved: offload.tokensRemoved,
 					});
 
-					log.info(`[context-budget] Layer 4 wave ${wave + 1}: archived ${offload.archivedIds.size} turns in ${offload.blocks} block(s) (~${offload.tokensRemoved} tokens), deficit now ${Math.max(0, dynamicDeficit)} (${Date.now() - offloadT0}ms)`);
+					log.info(`[context-budget] Layer 4 wave ${wave + 1}: archived ${offload.archivedIds.size} turns in ${offload.blocks} block(s) (~${offload.tokensRemoved} tokens), deficit now ${Math.max(0, dynamicDeficit)} (${(performance.now() - offloadT0).toFixed(1)}ms)`);
 				}
 
 				if (l4Verdict.allowed && newlyArchived.length > 0) {
@@ -1640,11 +1640,18 @@ export function contextBudget(pi: PiExtensionApi): void {
 		} as const,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			recallCount++; // surfaced in the footer status line
+			// Latency instrumentation — gated log sink only (PI_STACK_CB_LOG=1), never console:
+			// spans the load (ledger read + dup map) and the search/format halves so the recall
+			// cost can be told apart from the model round-trip that triggered it.
+			const recallT0 = performance.now();
 			const sessionId = ctx?.sessionManager?.getSessionId?.() ?? "";
+			const loadT0 = performance.now();
 			const entries = readLedgerEntries(sessionId);
 			const dups = readDupMap(sessionId); // Layer 4d marks — annotate near-dups, content still returned in full
+			const loadMs = performance.now() - loadT0;
 
 			if (entries.length === 0) {
+				log.info(`[context-budget] budget.recall: ledger empty — total=${(performance.now() - recallT0).toFixed(1)}ms`);
 				return { content: [{ type: "text", text: "Offload ledger is empty — nothing has been archived for this session." }] };
 			}
 
@@ -1652,6 +1659,7 @@ export function contextBudget(pi: PiExtensionApi): void {
 			const PER_ENTRY_CAP = 4000;
 			const TOTAL_CAP = 12000;
 
+			const searchT0 = performance.now();
 			let matches;
 			let searchNote = "";
 			if (params.id) {
@@ -1674,8 +1682,10 @@ export function contextBudget(pi: PiExtensionApi): void {
 			} else {
 				matches = entries.slice(-limit); // no filter → newest entries as a friendly default
 			}
+			const searchMs = performance.now() - searchT0;
 
 			if (matches.length === 0) {
+				log.info(`[context-budget] budget.recall: no match — entries=${entries.length} load=${loadMs.toFixed(1)}ms search=${searchMs.toFixed(1)}ms total=${(performance.now() - recallT0).toFixed(1)}ms`);
 				return {
 					content: [{
 						type: "text",
@@ -1755,6 +1765,9 @@ export function contextBudget(pi: PiExtensionApi): void {
 			// stubbing skips it for as long as the id registry says the copies are live.
 			const responseText = parts.join("\n");
 			markRecallCopyText(sessionId, responseText);
+			log.info(
+				`[context-budget] budget.recall: query="${String(params.query ?? params.id ?? "")}" entries=${entries.length} matches=${matches.length} emitted=${emittedIds.length} pointers=${alreadyInContext.length} — load=${loadMs.toFixed(1)}ms search=${searchMs.toFixed(1)}ms total=${(performance.now() - recallT0).toFixed(1)}ms`,
+			);
 			return { content: [{ type: "text", text: responseText }] };
 		},
 	});
