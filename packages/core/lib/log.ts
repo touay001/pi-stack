@@ -8,7 +8,7 @@
  * firings and kernel lifecycle events can be tailed in real time:
  *
  *   env PI_STACK_CB_LOG=1 pi        # any shell incl. fish
- *   tail -f /tmp/pi-stack.log
+ *   tail -f <tmpdir>/pi-stack.log   # /tmp on POSIX, %TEMP% on Windows
  *
  * The env gate is deliberate: any message that is NOT gated here would be
  * emitted to console.* and therefore surfaced into the model's input

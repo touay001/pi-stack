@@ -71,8 +71,8 @@ export function resolveVenvDir(): string {
  * Windows (both `uv venv` and `python -m venv` lay out that way). Owned here
  * so bootstrap/migrate/spawn can never disagree about where python lives.
  */
-export function venvPython(venvDir: string): string {
-	return process.platform === "win32"
+export function venvPython(venvDir: string, platform: NodeJS.Platform = process.platform): string {
+	return platform === "win32"
 		? join(venvDir, "Scripts", "python.exe")
 		: join(venvDir, "bin", "python");
 }
@@ -298,7 +298,7 @@ function runCmd(cmd: string, args: string[], timeoutMs: number): Promise<{ code:
  * First-use venv creation at VENV_DIR + install of the shipped REQS.
  * uv with the system interpreter first; if wheels are missing there
  * (e.g. pyzmq on a very fresh CPython), uv with a managed 3.12; finally
- * plain python3 -m venv. Each failed attempt is wiped before the next.
+ * plain `python3` (or `python` on Windows) -m venv. Each failed attempt is wiped before the next.
  * Exported so kernel/index.ts (the python tool) shares the same venv and
  * bootstrap path instead of carrying a private copy.
  */

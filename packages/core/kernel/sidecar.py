@@ -30,7 +30,8 @@ Lifecycle guarantees (zombie prevention):
       closes) -> kernel shut down, exit.
     - SIGTERM / SIGINT / any unhandled exception -> same, via finally+atexit.
     - Before boot, a stale kernel pid left by a previous sidecar that was
-      itself SIGKILLed is swept (orphan detection via /proc/<pid> ppid==1).
+      itself SIGKILLed is swept (orphan detection via /proc/<pid> ppid==1 on
+      POSIX, via psutil ppid/liveness on Windows).
 """
 
 from __future__ import annotations
@@ -514,6 +515,44 @@ def pid_ppid(pid: int) -> int | None:
         return None
 
 
+def _terminate_windows(pid: int, timeout: float = 5.0) -> bool:
+    """Terminate a Windows process and confirm it died. Returns True only
+    once the process is gone (terminate, then hard kill as fallback)."""
+    import psutil
+    try:
+        proc = psutil.Process(pid)
+    except psutil.NoSuchProcess:
+        return True  # already gone — nothing to sweep
+    try:
+        proc.terminate()
+    except psutil.NoSuchProcess:
+        return True
+    except psutil.Error:
+        pass  # fall through to wait/kill attempts
+    try:
+        proc.wait(timeout=timeout)
+        return True
+    except psutil.NoSuchProcess:
+        return True
+    except psutil.TimeoutExpired:
+        pass  # ignored terminate — escalate to a hard kill
+    except psutil.Error:
+        return False
+    try:
+        proc.kill()
+    except psutil.NoSuchProcess:
+        return True
+    except psutil.Error:
+        return False
+    try:
+        proc.wait(timeout=timeout)
+        return True
+    except psutil.NoSuchProcess:
+        return True
+    except (psutil.TimeoutExpired, psutil.Error):
+        return False
+
+
 def sweep_stale_kernel(outdir: Path) -> None:
     """Kill a kernel orphaned by a previous sidecar that was SIGKILLed."""
     pid_file = outdir / "kernel.pid"
@@ -530,14 +569,16 @@ def sweep_stale_kernel(outdir: Path) -> None:
         orphan = ppid is None or ppid == 1 or (IS_WINDOWS and not pid_alive(ppid))
         if orphan:
             if IS_WINDOWS:
-                import psutil
-                try:
-                    psutil.Process(pid).terminate()
-                except psutil.Error:
-                    pass
+                if _terminate_windows(pid):
+                    log(f"swept orphaned kernel pid {pid}")
+                else:
+                    # Never claim a sweep that did not happen: leave the pid
+                    # file so the next sidecar boot retries, and say so.
+                    log(f"failed to sweep orphaned kernel pid {pid} — leaving pid file")
+                    return
             else:
                 os.kill(pid, signal.SIGKILL)
-            log(f"swept orphaned kernel pid {pid}")
+                log(f"swept orphaned kernel pid {pid}")
     pid_file.unlink(missing_ok=True)
 
 
@@ -616,22 +657,21 @@ class Sidecar:
         if proc is None:
             raise RuntimeError("no kernel process")
         if IS_WINDOWS:
+            if proc.pid is None:
+                raise RuntimeError("no kernel pid")
             # jupyter_client's launcher starts the kernel with
             # CREATE_NEW_PROCESS_GROUP on Windows, so CTRL_BREAK_EVENT
             # reaches it (ipykernel maps the console break to
-            # KeyboardInterrupt). CTRL_C_EVENT is the fallback; if neither
-            # lands, terminate hard — run_code then reports the kernel dead.
+            # KeyboardInterrupt). A successful os.kill() does NOT prove the
+            # break was delivered, so grace-wait and then escalate to
+            # CTRL_C_EVENT rather than returning on the first send —
+            # mirroring the POSIX path (SIGINT only, never a hard kill).
             for sig in (signal.CTRL_BREAK_EVENT, signal.CTRL_C_EVENT):
                 try:
                     os.kill(proc.pid, sig)
-                    return
                 except OSError:
-                    pass
-            import psutil
-            try:
-                psutil.Process(proc.pid).terminate()
-            except psutil.Error:
-                pass
+                    pass  # try the next signal
+                time.sleep(0.5)  # grace period for the interrupt to land
             return
         pgid = getattr(prov, "pgid", None)
         if pgid and hasattr(os, "killpg"):

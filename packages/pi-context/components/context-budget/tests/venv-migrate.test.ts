@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { migrateLegacyVenvAt } from "@pi-context/core/kernel/sidecar-client.js";
+import { migrateLegacyVenvAt, venvPython } from "@pi-context/core/kernel/sidecar-client.js";
 
 // migrateLegacyVenvAt is the parameterized core behind migrateLegacyVenv():
 // it must move a legacy in-package venv into the XDG state dir WITHOUT ever
@@ -80,5 +80,32 @@ describe("migrateLegacyVenvAt", () => {
 		expect(result).toBe("moved");
 		expect(existsSync(legacy)).toBe(false);
 		expect(existsSync(join(target, "bin", "python"))).toBe(true);
+	});
+});
+
+describe("venvPython", () => {
+	it("win32 → Scripts/python.exe", () => {
+		expect(venvPython(join("state", "venv"), "win32")).toBe(
+			join("state", "venv", "Scripts", "python.exe"),
+		);
+	});
+
+	it("darwin → bin/python", () => {
+		expect(venvPython(join("state", "venv"), "darwin")).toBe(
+			join("state", "venv", "bin", "python"),
+		);
+	});
+
+	it("linux → bin/python", () => {
+		expect(venvPython(join("state", "venv"), "linux")).toBe(
+			join("state", "venv", "bin", "python"),
+		);
+	});
+
+	it("defaults to process.platform", () => {
+		const expected = process.platform === "win32"
+			? join("state", "venv", "Scripts", "python.exe")
+			: join("state", "venv", "bin", "python");
+		expect(venvPython(join("state", "venv"))).toBe(expected);
 	});
 });

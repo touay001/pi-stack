@@ -30,6 +30,8 @@
  *
  * Entry of @pi-context/kernel (packages/kernel/kernel-context-store.ts).
  */
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
 	clampTimeout,
@@ -131,7 +133,9 @@ function validateName(raw: unknown): string | null {
 async function ensure(ctx: ExtensionContext): Promise<void> {
 	const workdir = ctx.sessionManager.getCwd() || ctx.cwd;
 	const sessionFile = ctx.sessionManager.getSessionFile();
-	const outdir = sessionFile ? `${sessionFile}.pyout.d` : `/tmp/pi-kernel-${ctx.sessionManager.getSessionId()}`;
+	// tmpdir(), not "/tmp": on Windows "/tmp" is a drive-rooted path (C:\tmp)
+	// that needs admin rights to create, so the fallback is broken there.
+	const outdir = sessionFile ? `${sessionFile}.pyout.d` : join(tmpdir(), `pi-kernel-${ctx.sessionManager.getSessionId()}`);
 	await client.ensure({ workdir, outdir, notify: (m) => ctx.ui.notify(m, "info") });
 }
 
