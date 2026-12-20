@@ -204,3 +204,21 @@ describe("serializeForLedger fast path + blob extraction (perf fix B)", () => {
 		}
 	});
 });
+
+describe("ledger write failure — never report unpersisted ids", () => {
+	it("returns empty archivedIds/tokens/blocks when appendLedgerEntries throws", () => {
+		const sid = freshSession("write-fail");
+		const file = ledgerPathForSession(sid);
+		// A directory at the ledger path makes every append throw (EISDIR).
+		fs.mkdirSync(file, { recursive: true });
+		try {
+			const messages = Array.from({ length: 4 }, (_, i) => msg("user", 400, 100 + i));
+			const res = offloadStaleTurns(messages, sid, 2, null, 10, 0, 0);
+			expect(res.archivedIds.size).toBe(0);
+			expect(res.tokensRemoved).toBe(0);
+			expect(res.blocks).toBe(0);
+		} finally {
+			fs.rmdirSync(file);
+		}
+	});
+});

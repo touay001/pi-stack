@@ -317,15 +317,21 @@ export function offloadStaleTurns(
         const epoch = readEpoch(sessionId); // session-resume Phase 1: stamp every row
         const existingIds = loadLedger(file).ids; // cache-aware (H3-lite/M5): one stat() gates reuse
         const payloadLines: string[] = [];
+        // Staged, not yet reported: ids/tokens commit to archivedIds/totalTokens
+        // only AFTER appendLedgerEntries succeeds. Callers filter returned ids
+        // out of the prompt view unconditionally, so reporting unpersisted ids
+        // on a failed write would drop turns from the request with no archive.
+        const pendingIds = new Set<string>();
+        let pendingTokens = 0;
         for (const block of batchBlocks) {
             const blockId = blockIdFor(block);
             for (const b of block) {
             for (let k = b.startIdx; k < b.endIdx; k++) {
                 const m = messages[k];
                 const id = stableMsgId(m)!; // units are pre-checked trackable
-                if (existingIds.has(id) || archivedIds.has(id)) continue; // crash/retry dedup
-                archivedIds.add(id);
-                totalTokens += messagePayloadTokens(m);
+                if (existingIds.has(id) || pendingIds.has(id)) continue; // crash/retry dedup
+                pendingIds.add(id);
+                pendingTokens += messagePayloadTokens(m);
 
                 // C2 fix: binary blobs go to side files; the ledger keeps a
                 // $blob pointer — full fidelity WITHOUT megabytes inside the
@@ -349,18 +355,26 @@ export function offloadStaleTurns(
             }
         }
         appendLedgerEntries(file, payloadLines);
+        // Persisted — now safe to report. (blob side files written earlier
+        // are harmless orphans if this line had thrown; the ledger row is
+        // the commit point.)
+        for (const id of pendingIds) archivedIds.add(id);
+        totalTokens += pendingTokens;
     } catch (err) {
         // Best-effort by design (must not block the request) — but never
         // SILENT: fs failures must be distinguishable from success (M3).
+        // Nothing commits: archivedIds stays empty, so callers keep these
+        // turns in the prompt view and a later wave retries the archive.
         log.warn(`[context-budget] ledger write failed: ${err instanceof Error ? err.message : String(err)}`);
     }
 
     // Physically remove them from the prompt view by returning ids.
     // The caller will filter them out before sending to the model.
+    // blocks reflects only persisted waves: 0 on any write failure.
     return {
         archivedIds,
         tokensRemoved: totalTokens,
-        blocks: batchBlocks.length,
+        blocks: archivedIds.size > 0 ? batchBlocks.length : 0,
     };
 }
 
