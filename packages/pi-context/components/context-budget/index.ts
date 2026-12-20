@@ -131,6 +131,10 @@ interface PiToolResult {
 interface PiToolParams {
 	query?: string;
 	id?: string;
+	/** Batch of exact ledger entry ids — one call fetches all (§round-trip reduction). */
+	ids?: string[];
+	/** Batch of search queries — one call runs all (§round-trip reduction). */
+	queries?: string[];
 	limit?: number;
 }
 
@@ -1621,13 +1625,15 @@ export function contextBudget(pi: PiExtensionApi): void {
 		description:
 			"Retrieve full-fidelity turns that were offloaded out of the context window by the budget manager. " +
 			"The Living Manifest table (under the system prompt) lists what exists as pointer rows. " +
-			"Search by case-insensitive substring across ids, roles and content, or fetch an exact ledger id. " +
+			"Search by case-insensitive substring across ids, roles and content, fetch exact ledger id(s), " +
+			"or batch several ids/queries into ONE call (ids[]/queries[]) — prefer batching over repeated calls. " +
 			"Use this whenever past conversation or tool output is missing from the visible history — " +
 			"instead of redoing work or guessing.",
 		promptSnippet:
-			"budget.recall — fetch offloaded turns (search by text or id) when past context is missing from the prompt",
+			"budget.recall — fetch offloaded turns (search by text or id; batch via ids[]/queries[] in ONE call) when past context is missing from the prompt",
 		promptGuidelines: [
 			"When you need prior conversation or tool output that is no longer visible above (see the Living Manifest table), fetch it with budget.recall — do not re-derive or guess it.",
+			"BATCH your fetches: when you need several entries, pass them all as `ids` (or several searches as `queries`) in ONE budget.recall call — one round-trip instead of N. Each call costs a full model generation; the ledger side of a batch is sub-millisecond.",
 			"When a loop repeats, budget.recall the earlier attempt to diff what changed instead of retrying blind.",
 		],
 		parameters: {
@@ -1635,7 +1641,9 @@ export function contextBudget(pi: PiExtensionApi): void {
 			properties: {
 				query: { type: "string", description: "Search terms matched individually (case-insensitive substring) against entry ids, roles, blockIds and content. Entries containing ALL terms are returned; if none do, entries matching ANY term are shown (most term hits first)" },
 				id: { type: "string", description: "Exact ledger entry id (e.g. toolResult-1787465967929) — takes precedence over query" },
-				limit: { type: "number", description: "Max entries to return, 1–10 (default 3; most recent matches first). Each entry body is capped at ~4k chars and the full response stays within a ~12k-char budget." },
+				ids: { type: "array", items: { type: "string" }, description: "Batch of exact ledger entry ids — fetches ALL of them in ONE call (prefer this over N separate id recalls). Ids not found are reported; results share the total budget with any queries." },
+				queries: { type: "array", items: { type: "string" }, description: "Batch of search queries — runs ALL of them in ONE call (prefer this over N separate query recalls). Each query contributes up to `limit` matches; results are deduped (ids first, then queries) and share the total budget." },
+				limit: { type: "number", description: "Per-query match cap, 1–10 (default 3; most recent matches first). Id fetches return every requested id. Each entry body is capped at ~4k chars and the full response stays within a ~12k-char budget — entries that don't fit are listed as omitted." },
 			},
 		} as const,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -1660,12 +1668,33 @@ export function contextBudget(pi: PiExtensionApi): void {
 			const TOTAL_CAP = 12000;
 
 			const searchT0 = performance.now();
-			let matches;
+			// Batch fetch (§round-trip reduction): ids[]/queries[] let the model pull
+			// everything it anticipates needing in ONE tool call. Each call costs a
+			// full model generation; the ledger side of a batch is sub-millisecond,
+			// so batching is nearly free. Single-value id/query still work and merge
+			// into the same batch (ids first, then queries, deduped by entry id).
+			const idsBatch = [
+				...(Array.isArray(params.ids) ? params.ids.map(String) : []),
+				...(params.id ? [String(params.id)] : []),
+			];
+			const queriesBatch = [
+				...(Array.isArray(params.queries) ? params.queries.map(String) : []),
+				...(params.query ? [String(params.query)] : []),
+			];
+			const batched = (Array.isArray(params.ids) && params.ids.length > 0)
+				|| (Array.isArray(params.queries) && params.queries.length > 0);
+
+			const matchesById = new Map<string, (typeof entries)[number]>(); // first-seen order
+			const notFoundIds: string[] = [];
+			for (const id of idsBatch) {
+				const hits = entries.filter((e) => String(e.id) === id);
+				if (hits.length === 0) notFoundIds.push(id);
+				else for (const hit of hits) if (!matchesById.has(String(hit.id))) matchesById.set(String(hit.id), hit);
+			}
+
 			let searchNote = "";
-			if (params.id) {
-				const exact = entries.filter((e) => e.id === params.id);
-				matches = exact;
-			} else if (params.query) {
+			const queryNotes: string[] = [];
+			for (const q of queriesBatch) {
 				// Term-tokenized search (searchSessionLedger): every whitespace-separated
 				// term must appear in the entry; a multi-term query matching nothing whole
 				// falls back to ANY-term matches. The old whole-phrase substring match made
@@ -1673,23 +1702,39 @@ export function contextBudget(pi: PiExtensionApi): void {
 				// return false "no match" against ledgers full of the individual terms.
 				// Session-keyed variant memoizes the haystacks on the ledger snapshot —
 				// the O(archive) stringify runs once per append, not per query.
-				const found = searchSessionLedger(sessionId, String(params.query));
-				matches = found.mode === "or"
+				const found = searchSessionLedger(sessionId, q);
+				const picked = found.mode === "or"
 					? found.matches.slice(0, limit) // relevance-ordered — most term hits first
 					: found.matches.slice(-limit); // chronological — most recent matches
-				if (found.mode === "or") searchNote = ` — no entry matched ALL terms; showing ANY-term matches (most term hits first)`;
-				else if (found.mode === "empty") searchNote = " — query had no searchable terms";
-			} else {
-				matches = entries.slice(-limit); // no filter → newest entries as a friendly default
+				if (found.mode === "or") {
+					const note = `no entry matched ALL terms of "${q}" — ANY-term matches shown (most term hits first)`;
+					queryNotes.push(note);
+					if (queriesBatch.length === 1 && !batched) searchNote = ` — ${note}`;
+				} else if (found.mode === "empty") {
+					const note = `query "${q}" had no searchable terms`;
+					queryNotes.push(note);
+					if (queriesBatch.length === 1 && !batched) searchNote = ` — ${note}`;
+				}
+				for (const e of picked) if (!matchesById.has(String(e.id))) matchesById.set(String(e.id), e);
 			}
+
+			const matches = idsBatch.length === 0 && queriesBatch.length === 0
+				? entries.slice(-limit) // no filter → newest entries as a friendly default
+				: [...matchesById.values()];
 			const searchMs = performance.now() - searchT0;
 
 			if (matches.length === 0) {
+				const what = idsBatch.length > 0 || queriesBatch.length > 0
+					? [
+						notFoundIds.length > 0 ? `ids not found: ${notFoundIds.join(", ")}` : "",
+						...queryNotes,
+					].filter(Boolean).join("; ")
+					: `${params.id ? `id "${params.id}"` : `query "${params.query}"`}`;
 				log.info(`[context-budget] budget.recall: no match — entries=${entries.length} load=${loadMs.toFixed(1)}ms search=${searchMs.toFixed(1)}ms total=${(performance.now() - recallT0).toFixed(1)}ms`);
 				return {
 					content: [{
 						type: "text",
-						text: `No offloaded entries matched ${params.id ? `id "${params.id}"` : `query "${params.query}"`}. ` +
+						text: `No offloaded entries matched ${what}. ` +
 							`The ledger holds ${entries.length} entries — try a single distinctive term (terms are matched individually, not as a phrase), or check the Living Manifest table for ids.`,
 					}],
 				};
@@ -1718,11 +1763,21 @@ export function contextBudget(pi: PiExtensionApi): void {
 				return depth > 0; // inside an unclosed thinking block = unsafe to slice
 			};
 
-			const parts = [`Recalled ${matches.length} of ${entries.length} ledger entries${params.query ? ` (query: "${params.query}"${searchNote})` : ""}${alreadyInContext.length > 0 ? ` — ${alreadyInContext.length} already in context (pointers only)` : ""}:`];
+			const batchParts: string[] = [];
+			if (idsBatch.length > 0) batchParts.push(`${idsBatch.length} id${idsBatch.length === 1 ? "" : "s"}`);
+			if (queriesBatch.length > 0) batchParts.push(`${queriesBatch.length} quer${queriesBatch.length === 1 ? "y" : "ies"}`);
+			const batchNote = batched
+				? ` — batch: ${batchParts.join(" + ")}${notFoundIds.length > 0 ? ` (${notFoundIds.length} not found: ${notFoundIds.join(", ")})` : ""}`
+				: "";
+			const parts = [`Recalled ${matches.length} of ${entries.length} ledger entries${batchNote}${!batched && params.query ? ` (query: "${params.query}"${searchNote})` : ""}${alreadyInContext.length > 0 ? ` — ${alreadyInContext.length} already in context (pointers only)` : ""}:`];
 			if (alreadyInContext.length > 0) {
 				parts.push(`\nℹ️ Already in context (recalled within the last ${Math.round(RECALL_COPY_TTL_MS / 60_000)} min) — refer to the earlier budget.recall result above instead of re-fetching:`);
 				for (const e of alreadyInContext) parts.push(`- ${e.id} (${e.role})`);
 			}
+			if (batched && queryNotes.length > 0) {
+				parts.push(`\nℹ️ Query notes: ${queryNotes.join("; ")}`);
+			}
+			let budgetSpent = false;
 			let total = 0;
 			const emittedIds: string[] = []; // entries whose content was actually re-injected → recall-copy registry (§recall-copy)
 			for (const e of needed) {
@@ -1752,12 +1807,24 @@ export function contextBudget(pi: PiExtensionApi): void {
 					parts.push(`\n### ${e.id} (${e.role})${dupNote}\n${body}`);
 					emittedIds.push(String(e.id));
 				} else {
-					// Total budget spent — stop emitting further entries.
+					// Total budget spent — stop emitting further entries. Track the
+					// rest so the response can tell the model what it didn't get
+					// (in batch mode partial delivery is the norm, not the exception).
+					budgetSpent = true;
 					break;
 				}
 			}
+			const droppedIds: string[] = [];
+			if (budgetSpent) {
+				const emitted = new Set(emittedIds);
+				for (const e of needed) if (!emitted.has(String(e.id))) droppedIds.push(String(e.id));
+			}
 			// §recall-copy: mark only what was actually emitted above as having a live in-context copy
 			markRecallCopy(sessionId, emittedIds);
+
+			if (droppedIds.length > 0) {
+				parts.push(`\n⚠️ ${droppedIds.length} entr${droppedIds.length === 1 ? "y" : "ies"} omitted — the ~${TOTAL_CAP}-char total budget was spent: ${droppedIds.join(", ")}. Fetch them in a follow-up call, or narrow the queries.`);
+			}
 
 			parts.push("\nℹ️ Entries containing `{$blob: path}` reference raw binary payloads (images) stored at those paths — read them with the python tool if needed.");
 			// And register the FINAL response text as a live-copy carrier (pointer-only
@@ -1766,7 +1833,7 @@ export function contextBudget(pi: PiExtensionApi): void {
 			const responseText = parts.join("\n");
 			markRecallCopyText(sessionId, responseText);
 			log.info(
-				`[context-budget] budget.recall: query="${String(params.query ?? params.id ?? "")}" entries=${entries.length} matches=${matches.length} emitted=${emittedIds.length} pointers=${alreadyInContext.length} — load=${loadMs.toFixed(1)}ms search=${searchMs.toFixed(1)}ms total=${(performance.now() - recallT0).toFixed(1)}ms`,
+				`[context-budget] budget.recall: ${batched ? `batch(ids=${idsBatch.length},queries=${queriesBatch.length})` : `query="${String(params.query ?? params.id ?? "")}"`} entries=${entries.length} matches=${matches.length} emitted=${emittedIds.length} pointers=${alreadyInContext.length}${notFoundIds.length > 0 ? ` notFound=${notFoundIds.length}` : ""}${droppedIds.length > 0 ? ` dropped=${droppedIds.length}` : ""} — load=${loadMs.toFixed(1)}ms search=${searchMs.toFixed(1)}ms total=${(performance.now() - recallT0).toFixed(1)}ms`,
 			);
 			return { content: [{ type: "text", text: responseText }] };
 		},

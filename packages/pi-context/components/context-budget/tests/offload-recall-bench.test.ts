@@ -13,9 +13,15 @@
 //   - recall: readLedgerEntries + readDupMap + searchSessionLedger, measured
 //     cold (cache invalidated → full parse + haystack build) and hot (stat-hit
 //     cache + memoized haystacks — the common case).
+//   - recall batching (§round-trip reduction): the REAL budget.recall execute,
+//     booted against a capture-only fake pi (same pattern as
+//     progress-compaction-loop.test.ts), batched ids[]/queries[] vs N
+//     individual calls. The tool-side ms are near-equal — the win is calls
+//     5→1 / 3→1, i.e. one model generation instead of five/three.
 //
 // Timings are printed, not asserted — they depend on the host disk/CPU. The
-// assertions only check the harness made real progress.
+// assertions only check the harness made real progress and the batch contract
+// (every requested id delivered, batch annotation present).
 import { describe, it, expect, afterEach } from "vitest";
 import * as fs from "node:fs";
 import { performance } from "node:perf_hooks";
@@ -29,6 +35,7 @@ import {
 	UNTRACKED_MSG,
 } from "../layer-kernel-offload.js";
 import { readDupMap } from "../dedup.js";
+import { contextBudget } from "../index.js";
 
 const BENCH = process.env.PI_STACK_BENCH === "1";
 
@@ -59,15 +66,39 @@ function timeIt(fn: () => void): number {
 	return performance.now() - t0;
 }
 
+/** Production caller loop: wave → filter archived ids → repeat until empty. */
+function drainLedger(msgs: BenchMsg[], sid: string): { drainMs: number; calls: number; archivedTotal: number } {
+	let working = msgs as never[];
+	let drainMs = 0;
+	let calls = 0;
+	let archivedTotal = 0;
+	for (;;) {
+		calls++;
+		let archived = 0;
+		drainMs += timeIt(() => {
+			const res = offloadStaleTurns(working, sid, 2, null, 10, 256, 0);
+			archived = res.archivedIds.size;
+			archivedTotal += archived;
+			if (archived > 0) {
+				working = working.filter((m) => !res.archivedIds.has(stableMsgId(m) ?? UNTRACKED_MSG));
+			}
+		});
+		if (archived === 0 || calls > 500) break;
+	}
+	return { drainMs, calls, archivedTotal };
+}
+
 const sessionIds: string[] = [];
 
+function cleanupSessions() {
+	invalidateLedgerCache();
+	for (const sid of sessionIds.splice(0)) {
+		try { fs.unlinkSync(ledgerPathForSession(sid)); } catch { /* already gone */ }
+	}
+}
+
 describe.skipIf(!BENCH)("offload/recall latency bench", () => {
-	afterEach(() => {
-		invalidateLedgerCache();
-		for (const sid of sessionIds.splice(0)) {
-			try { fs.unlinkSync(ledgerPathForSession(sid)); } catch { /* already gone */ }
-		}
-	});
+	afterEach(cleanupSessions);
 
 	it("drain + recall timings at 50/200/500 turns", () => {
 		const rows: string[] = [];
@@ -78,23 +109,7 @@ describe.skipIf(!BENCH)("offload/recall latency bench", () => {
 			// Offload: production caller loop. The timed span matches the
 			// instrumented offloadT0 window in index.ts (wave + filter +
 			// bookkeeping).
-			let working = makeTurns(n) as never[];
-			let drainMs = 0;
-			let calls = 0;
-			let archivedTotal = 0;
-			for (;;) {
-				calls++;
-				let archived = 0;
-				drainMs += timeIt(() => {
-					const res = offloadStaleTurns(working, sid, 2, null, 10, 256, 0);
-					archived = res.archivedIds.size;
-					archivedTotal += archived;
-					if (archived > 0) {
-						working = working.filter((m) => !res.archivedIds.has(stableMsgId(m) ?? UNTRACKED_MSG));
-					}
-				});
-				if (archived === 0 || calls > 500) break;
-			}
+			const { drainMs, calls, archivedTotal } = drainLedger(makeTurns(n), sid);
 
 			// Harness sanity: keepRecent=2 stays in context, everything else
 			// archives. A stalled drain (the original bug) fails here instead
@@ -122,5 +137,77 @@ describe.skipIf(!BENCH)("offload/recall latency bench", () => {
 		}
 		console.log("\n=== offload/recall latency bench (2KB/turn, keepRecent=2, batch=10) ===");
 		for (const r of rows) console.log(r);
+	});
+});
+
+describe.skipIf(!BENCH)("budget.recall batching — real execute (capture-only pi)", () => {
+	afterEach(cleanupSessions);
+
+	it("batched ids[]/queries[] vs N individual calls", async () => {
+		// Boot the extension against a capture-only fake pi — no pi runtime
+		// needed; SidecarClient is lazy (constructor spawns nothing) and init
+		// only registers handlers/tools.
+		const tools: Array<Record<string, any>> = [];
+		const pi = {
+			on: () => {},
+			registerTool: (t: Record<string, any>) => tools.push(t),
+			registerCommand: () => {},
+			sendUserMessage: () => {},
+		};
+		contextBudget(pi as any);
+		const recall = tools.find((t) => t.name === "budget.recall");
+		expect(recall).toBeDefined();
+
+		const ctxFor = (sid: string) => ({ sessionManager: { getSessionId: () => sid } }) as any;
+		const call = async (sid: string, params: Record<string, unknown>): Promise<string> => {
+			const res = await recall!.execute("bench-call", params, null, null, ctxFor(sid));
+			return res.content[0].text as string;
+		};
+
+		const N = 500;
+		// Two independent sessions: recall-copy / hot-TTL state is per-session,
+		// so the individual vs batched comparison can't contaminate itself.
+		const sidInd = `bench-batch-ind-${Date.now()}`;
+		const sidBat = `bench-batch-bat-${Date.now()}`;
+		sessionIds.push(sidInd, sidBat);
+		expect(drainLedger(makeTurns(N), sidInd).archivedTotal).toBe(N - 2);
+		expect(drainLedger(makeTurns(N), sidBat).archivedTotal).toBe(N - 2);
+
+		const ids = readLedgerEntries(sidInd).slice(0, 5).map((e) => String(e.id));
+		expect(ids.length).toBe(5);
+
+		// ── ids: 5 individual calls vs 1 batched call ──
+		let indIdsMs = 0;
+		for (const id of ids) {
+			const t0 = performance.now();
+			const text = await call(sidInd, { id });
+			indIdsMs += performance.now() - t0;
+			expect(text).toContain(id);
+		}
+		const t0b = performance.now();
+		const batIdsText = await call(sidBat, { ids });
+		const batIdsMs = performance.now() - t0b;
+		expect(batIdsText).toContain("batch: 5 ids");
+		for (const id of ids) expect(batIdsText).toContain(id);
+
+		// ── queries: 3 individual calls vs 1 batched call ──
+		const queries = ["turn 100", "turn 200", "turn 300"];
+		let indQMs = 0;
+		for (const q of queries) {
+			const t0 = performance.now();
+			const text = await call(sidInd, { query: q });
+			indQMs += performance.now() - t0;
+			expect(text).toContain("Recalled");
+		}
+		const t0q = performance.now();
+		const batQText = await call(sidBat, { queries });
+		const batQMs = performance.now() - t0q;
+		expect(batQText).toContain("batch: 3 queries");
+
+		console.log(
+			`\n=== budget.recall batching (${N}-turn ledger, ${N - 2} entries) ===\n` +
+			`ids:     5 individual calls = ${indIdsMs.toFixed(2)}ms total | 1 batched call = ${batIdsMs.toFixed(2)}ms | model round-trips 5 → 1\n` +
+			`queries: 3 individual calls = ${indQMs.toFixed(2)}ms total | 1 batched call = ${batQMs.toFixed(2)}ms | model round-trips 3 → 1`,
+		);
 	});
 });
