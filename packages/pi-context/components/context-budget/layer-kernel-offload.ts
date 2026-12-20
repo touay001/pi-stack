@@ -850,6 +850,31 @@ export function computeSyncPlan(
     return { mode: "append", delta: entries.slice(watermark), from: watermark };
 }
 
+/**
+ * Build the Python cell that pushes a sync plan into the kernel mirror var.
+ * Returns null for a skip plan (or an invalid varName — callers must only
+ * pass `_ctxstore_offloaded_<safeSessionKey>` names).
+ *
+ * The payload is embedded as a *quoted JSON string* and parsed with
+ * `json.loads`, NOT interpolated as a raw Python literal: ledger rows carry
+ * the original message content, including toolCall arguments with JSON
+ * `true`/`false`/`null`, which are NameErrors in Python. Double-encoding
+ * (`JSON.stringify(JSON.stringify(rows))`) yields a double-quoted literal
+ * whose escapes (\" \\ \n \uXXXX) Python parses identically.
+ */
+export function buildKernelSyncCode(
+    varName: string,
+    plan: KernelSyncPlan,
+): string | null {
+    if (plan.mode === "skip") return null;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(varName)) return null;
+    const rows = plan.mode === "full" ? plan.entries : plan.delta;
+    const payload = JSON.stringify(JSON.stringify(rows));
+    return plan.mode === "full"
+        ? `${varName} = __import__('json').loads(${payload})`
+        : `${varName} += __import__('json').loads(${payload})`; // list __iadd__ ≡ in-place extend
+}
+
 // ── Recall-hot set (compaction-aware recall / §recall-hot) ────────────────
 // When budget.recall returns a ledger entry, that content has just been paid for and is actively in use. Its original turn may re-enter the prompt view later — state-machine relaxation to NORMAL (§4.3 reversibility), or torn-tail recovery dropping its id from dedup — and immediately re-archiving it would thrash: retrieve → truncate → retrieve again. So recalled ids are marked "hot" here, excluded from offload victim selection, until they age out of the recent window; HOT_TTL_MS approximates that window (we can't read pi's internal recency directly).
 // Ids must be stableMsgId values — the same id space as ledger entries and unit.ids.

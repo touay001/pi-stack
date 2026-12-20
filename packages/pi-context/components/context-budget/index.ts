@@ -24,6 +24,7 @@ import {
 	ledgerPathForSession,
 	ledgerStats,
 	computeSyncPlan,
+	buildKernelSyncCode,
 	readEpoch,
 	bumpEpoch,
 	snapshotDirForSession,
@@ -606,11 +607,10 @@ async function syncEntriesToKernel(
 	entries: Array<Record<string, unknown>>,
 ): Promise<boolean> {
 	const plan = computeSyncPlan(entries, kernelSyncWatermark.get(sessionId));
-	if (plan.mode === "skip") return true;
+	if (plan.mode === "skip") return true; // nothing to push
+	const code = buildKernelSyncCode(varName, plan);
+	if (code === null) return true; // invalid varName — nothing to push
 	const rows = plan.mode === "full" ? plan.entries : plan.delta;
-	const code = plan.mode === "full"
-		? `${varName} = ${JSON.stringify(rows)}`
-		: `${varName} += ${JSON.stringify(rows)}`; // list __iadd__ ≡ in-place extend
 	try {
 		const res = await client.run(code, 30);
 		if (res.status !== "ok") {
