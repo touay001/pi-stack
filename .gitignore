@@ -35,3 +35,7 @@ config/pi/settings.json
 
 # local artifact, not for repo
 offload-flow.html
+
+# UIGraph artifacts (local, viewer-generated; not part of the stack)
+.uigraph*
+
