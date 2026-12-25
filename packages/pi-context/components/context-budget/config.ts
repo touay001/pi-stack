@@ -119,8 +119,8 @@ export interface AutoCompactConfig {
 export interface GatesConfig {
 	/** Master switch — off by default until verified end-to-end (house style). */
 	enabled: boolean;
-	/** Enabled gate rules; "deps" blocks progress start/complete with unmet dependencies (mirror-only, Phase A). */
-	rules: Array<"deps">;
+	/** Enabled gate rules: "deps" blocks progress start/complete with unmet dependencies (mirror-only, Phase A); "evidence" requires a successful tool_result since a step's start (session-branch); "artifact" restricts edit/write to declared artifacts while a step is in progress (Phase B, opt-in separately). */
+	rules: Array<"deps" | "evidence" | "artifact">;
 }
 
 export interface ObservabilityConfig {
