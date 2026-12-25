@@ -1,4 +1,11 @@
 # credentials — never commit (also: they live OUTSIDE this repo, in agent dirs)
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite3
+*.db
+.DS_Store
 auth.json
 credentials.json
 *.pem
@@ -35,6 +42,10 @@ config/pi/settings.json
 
 # local artifact, not for repo
 offload-flow.html
+
+# local reply drafts, not for repo
+docs/reply-to-pi.*
+docs/.~lock.reply-to-pi.*#
 
 # UIGraph artifacts (local, viewer-generated; not part of the stack)
 .uigraph*

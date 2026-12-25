@@ -17,6 +17,7 @@ import { progressBuffer } from "./components/progress-buffer.js";
 import { projectMapper } from "./components/project-mapper.js";
 import { projectSkills } from "./components/project-skills.js";
 import { sessionSummariser } from "./components/session-summariser.js";
+import { stateGates } from "./components/state-gates.js";
 import { tokPerSec } from "./components/tok-per-sec.js";
 import { toolResultFormatters } from "./components/tool-result-formatters.js";
 import { webFetch } from "./components/web-fetch.js";
@@ -28,7 +29,7 @@ export default function piContext(pi: ExtensionAPI): void {
 	for (const ext of [
 		caseInsensitiveRead, changeContext, chunkReader, clearCommand, contextBudget,
 		growthAnalyze, learningLoop, payloadRecorder, progressBuffer, projectMapper, projectSkills, sessionSummariser,
-		tokPerSec, toolResultFormatters, webFetch, webSearch,
+		tokPerSec, toolResultFormatters, webFetch, webSearch, stateGates,
 	] as Array<(api: ExtensionAPI) => void>) {
 		ext(pi);
 	}

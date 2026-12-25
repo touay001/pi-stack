@@ -74,7 +74,7 @@ import { dirname } from "node:path";
 
 // ─── Data model ─────────────────────────────────────────────────────────────
 
-interface Step {
+export interface Step {
 	id: number;
 	title: string;
 	notes?: string;
@@ -97,7 +97,7 @@ interface ProgressDetails {
 }
 
 /** Shape of the on-disk mirror (`<sessionFile>.progress.json`). */
-interface ProgressMirror {
+export interface ProgressMirror {
 	version: 1;
 	sessionId: string;
 	/** Absent in --no-session mode, where there is no session JSONL to mirror beside. */
@@ -272,9 +272,38 @@ const ARCHIVE_MAX_BYTES = (() => {
  * Archive paths for a session, or null when there is no session file at all
  * (--no-session mode) — in that case there is no JSONL to archive beside.
  */
-function archivePaths(sessionFile: string | undefined): [string, string] | null {
+export function archivePaths(sessionFile: string | undefined): [string, string] | null {
 	if (!sessionFile) return null;
 	return [`${sessionFile}.archive.jsonl`, `${sessionFile}.archive.1.jsonl`];
+}
+
+/**
+ * Disk-mirror path for a session file (`<sessionFile>.progress.json`), or
+ * null when there is no session file (--no-session mode). Single owner for
+ * this derivation — gates and other read-only consumers must use it instead
+ * of re-templating the suffix, or the two would drift.
+ */
+export function mirrorPathForSessionFile(sessionFile: string | undefined): string | null {
+	return sessionFile ? `${sessionFile}.progress.json` : null;
+}
+
+/**
+ * Read + validate the disk mirror for a session file. Never throws: no
+ * session file, missing file, corrupt JSON, or wrong shape all return null,
+ * which callers treat as "no evidence — allow". The mirror is a read-only
+ * convenience (the session JSONL is the source of truth), so a torn or stale
+ * read must never gate a tool call.
+ */
+export async function readProgressMirror(sessionFile: string | undefined): Promise<ProgressMirror | null> {
+	const target = mirrorPathForSessionFile(sessionFile);
+	if (!target) return null;
+	try {
+		const parsed = JSON.parse(await readFile(target, "utf8")) as Partial<ProgressMirror>;
+		if (parsed.version !== 1 || !Array.isArray(parsed.steps)) return null;
+		return parsed as ProgressMirror;
+	} catch {
+		return null;
+	}
 }
 
 /** Control-flow marker: the archive step has nowhere to write. */

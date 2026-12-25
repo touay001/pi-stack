@@ -284,8 +284,15 @@ def _pi_ks_snap(_dir=__DIR__, _ledger_file=__LEDGER__, _epoch=__EPOCH__, _env_ba
                     _packages[_m] = str(getattr(_mod, "__version__", "?"))
                 except Exception: pass
             _env_diff = {"set": {}, "dropped": []}
+            # Never persist secret-looking values into meta.json: a snapshot
+            # dir may outlive the session and be browsable by other local
+            # users. Record the name only (restore leaves it untouched).
+            _SECRET_HINTS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD",
+                             "AUTH", "CREDENTIAL", "PRIVATE")
             for _k, _v in _os.environ.items():
                 if _env_baseline.get(_k) != _v:
+                    if any(_h in _k.upper() for _h in _SECRET_HINTS):
+                        continue
                     _env_diff["set"][_k] = str(_v)[:500]
             for _k in _env_baseline:
                 if _k not in _os.environ:

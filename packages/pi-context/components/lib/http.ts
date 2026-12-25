@@ -187,7 +187,7 @@ function decodeBody(bytes: Uint8Array, charset?: string): string {
  * `res.text()` is unbounded, and a page can be arbitrarily large (or a gzip
  * bomb behind a small content-length), so the cap is enforced while reading.
  */
-async function readBodyCapped(res: Response, maxBytes: number): Promise<string> {
+export async function readBodyCapped(res: Response, maxBytes: number): Promise<string> {
 	const declared = Number(res.headers.get("content-length") ?? "");
 	if (Number.isFinite(declared) && declared > maxBytes) {
 		res.body?.cancel().catch(() => {});

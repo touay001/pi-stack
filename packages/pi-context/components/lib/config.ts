@@ -8,7 +8,7 @@
  *   3. auto — searxng if SEARXNG_URL is set, else duckduckgo (keyless by default:
  *      serpapi/brave would just fail without keys)
  */
-import { decodeEntities, fetchWithRetry } from "./http.js";
+import { decodeEntities, fetchWithRetry, readBodyCapped } from "./http.js";
 import type { ExtensionConfig, Provider, ProviderName, SearchRequest, SearchResult } from "./types.js";
 
 export const MAX_RESULTS_CAP = 20; // DESIGN.md §8.1: max_results is capped to 20
@@ -125,7 +125,9 @@ const duckduckgo: Provider = {
 				body: `q=${encodeURIComponent(req.query)}`,
 				timeoutMs: 15000,
 			});
-			html = await res.text();
+			// Cap the HTML body: a hostile/broken upstream must not OOM the
+			// extension process via an unbounded res.text().
+			html = await readBodyCapped(res, 2_000_000);
 			if (html.includes('class="result__a"') || attempt === 2) break; // empty page → soft-blocked, retry once
 			await new Promise((r) => setTimeout(r, 750));
 		}

@@ -51,6 +51,10 @@
     "cooldownMs": 600000,
     "maxPerSession": 3
   },
+  "gates": {
+    "enabled": false,
+    "rules": ["deps"]
+  },
   "thinkingInterceptor": {
     "enabled": true,
     "engine": "extractive",

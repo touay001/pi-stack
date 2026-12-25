@@ -16,7 +16,7 @@
  * - Prunes to the newest MAX_FILES so a forgotten "on" can't fill the disk.
  * - Lives OUTSIDE the repo (XDG state, same home as the iKernel venv).
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -60,7 +60,8 @@ export function payloadRecorder(pi: ExtensionAPI): void {
 	pi.on("before_provider_request", (event, ctx) => {
 		if (!isRecording()) return; // undefined = payload unchanged
 		const dir = recordingDir();
-		mkdirSync(dir, { recursive: true });
+		mkdirSync(dir, { recursive: true, mode: 0o700 });
+		chmodSync(dir, 0o700); // tighten a dir created before this fix
 		const num = String(nextNum()).padStart(4, "0");
 		writeFileSync(
 			join(dir, `req-${num}.json`),
@@ -73,8 +74,9 @@ export function payloadRecorder(pi: ExtensionAPI): void {
 				},
 				null,
 				1,
-			),
-		);
+		),
+		{ mode: 0o600 }, // full provider payloads may contain prompts/secrets
+	);
 		prune(dir);
 	});
 
@@ -82,12 +84,13 @@ export function payloadRecorder(pi: ExtensionAPI): void {
 		description: "Toggle wire-level payload recording (post-hoc token analysis)",
 		handler: async (_args, ctx) => {
 			const dir = recordingDir();
-			mkdirSync(dir, { recursive: true });
+			mkdirSync(dir, { recursive: true, mode: 0o700 });
+			chmodSync(dir, 0o700);
 			if (isRecording()) {
 				rmSync(flagFile(), { force: true });
 				ctx.ui.notify(`payload recording OFF (${listRecordings().length} files in ${dir})`, "info");
 			} else {
-				writeFileSync(flagFile(), "on");
+				writeFileSync(flagFile(), "on", { mode: 0o600 });
 				ctx.ui.notify(`payload recording ON → ${dir}`, "info");
 			}
 		},

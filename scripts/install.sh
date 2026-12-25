@@ -27,6 +27,7 @@
 #   - $HOME / $XDG_* only, no hard-coded absolute home paths (13 of those lived here
 #     before the split, which made this script unusable for any other user).
 set -eu
+umask 077 # installer creates agent state/venvs; never world-readable
 . "$(cd "$(dirname "$0")" && pwd)/install-lib.sh"
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -40,11 +41,13 @@ for arg in "$@"; do
   esac
 done
 
-run() { if [ "$DRY" = 1 ]; then info "dry-run: $*"; else eval "$@"; fi; }
+# Array args, never eval: paths with spaces/quotes are passed literally,
+# and no string interpolation can smuggle extra commands into a run.
+run() { if [ "$DRY" = 1 ]; then info "dry-run: $*"; else "$@"; fi; }
 
 step "pi extension package"
 if have pi; then
-  run "pi install '$REPO'"
+  run pi install "$REPO"
   info "registered as a local-path package (user scope); entries load live from the working tree."
   if [ "$DRY" = 0 ]; then
     info "manifest: $(node -e 'const p=require(process.argv[1]+"/package.json");console.log(p.pi.extensions.length+" entries")' "$REPO") (root package.json pi.extensions)"
@@ -59,7 +62,7 @@ step "package dependencies"
 # @pi-context/core, which resolves through the clone's own node_modules link —
 # only npm creates it. Without this step nothing loads.
 if have npm; then
-  run "npm ci --prefix '$REPO' --no-audit --no-fund"
+  run npm ci --prefix "$REPO" --no-audit --no-fund
   if [ "$DRY" = 0 ]; then
     info "linked: $REPO/node_modules/@pi-context/core"
   fi
@@ -73,7 +76,7 @@ if [ -e "${PI_AGENT_DIR}/extensions/context-budget" ] || [ -L "${PI_AGENT_DIR}/e
 fi
 
 step "SYSTEM.md"
-run "link_one '${REPO}/config/pi/SYSTEM.md' '${PI_AGENT_DIR}/SYSTEM.md'"
+run link_one "$REPO/config/pi/SYSTEM.md" "$PI_AGENT_DIR/SYSTEM.md"
 
 step "skill loading"
 # pi loads every skill it finds (~/.pi/agent/skills, ~/.agents/skills) into EVERY
@@ -126,9 +129,13 @@ if [ "$DO_VENV" = 1 ]; then
   # automatically on first kernel use (bootstrapVenv); this flag only front-loads it.
   VENV="${XDG_STATE_HOME:-$HOME/.local/state}/pi_stack/venv"
   if have uv; then
-    run "mkdir -p \"$(dirname "$VENV")\""
-    run "uv venv '$VENV' --python python3 2>/dev/null || true"
-    run "uv pip install -r '${REPO}/packages/core/kernel/requirements.txt' --python '$VENV/bin/python'"
+    mkdir -p "$(dirname "$VENV")" # plain builtin — run() must not mask mkdir failure
+    if [ "$DRY" = 0 ]; then
+      uv venv "$VENV" --python python3 2>/dev/null || true
+    else
+      info "dry-run: uv venv $VENV --python python3"
+    fi
+    run uv pip install -r "$REPO/packages/core/kernel/requirements.txt" --python "$VENV/bin/python"
     info "venv ready: $VENV"
   else
     skip "uv not found — pi will bootstrap the venv on first kernel use"

@@ -116,6 +116,13 @@ export interface AutoCompactConfig {
 	triggerUtilization?: number;
 }
 
+export interface GatesConfig {
+	/** Master switch — off by default until verified end-to-end (house style). */
+	enabled: boolean;
+	/** Enabled gate rules; "deps" blocks progress start/complete with unmet dependencies (mirror-only, Phase A). */
+	rules: Array<"deps">;
+}
+
 export interface ObservabilityConfig {
 	/** Max log entries retained in ring buffer */
 	maxLogEntries: number;
@@ -278,6 +285,8 @@ export interface ContextBudgetConfig {
 	kernelSnapshots: KernelSnapshotsConfig;
 	/** Pre-compact flush + programmatic compaction on floor-bound entry */
 	autoCompact: AutoCompactConfig;
+	/** State gates — evidence-based tool_call blocks over the progress disk mirror */
+	gates: GatesConfig;
 	/** Thinking-token interceptor (generation-side summarisation at message_end) */
 	thinkingInterceptor: ThinkingInterceptorConfig;
 	/** Relevance-aware Layer-4 victim selection (semantic offload) */
@@ -376,6 +385,11 @@ export const DEFAULT_CONFIG: ContextBudgetConfig = {
 		enabled: false,     // opt-in — verify end-to-end before defaulting on (house style)
 		cooldownMs: 10 * 60_000, // must exceed worst-case compact duration → doubles as in-flight guard
 		maxPerSession: 3,        // hard cap on storage rewrites per process lifetime; then manual /compact
+	},
+
+	gates: {
+		enabled: false, // opt-in — verify end-to-end before defaulting on (house style)
+		rules: ["deps"],
 	},
 
 	thinkingInterceptor: {
