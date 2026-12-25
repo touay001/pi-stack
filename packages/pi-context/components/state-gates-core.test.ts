@@ -118,3 +118,75 @@ describe("evaluateGate — artifact rule (Phase B, mirror)", () => {
 		expect(evaluateGate("edit", { path: "src/other.ts" }, withArtifacts, ["deps"]).block).toBe(false);
 	});
 });
+
+describe("evaluateGate — edge cases", () => {
+	const noWork: GateEvidence = { startAnchorKnown: true, hasSuccessfulToolResultSinceStart: false };
+
+	it("allows an empty steps array", () => {
+		expect(evaluateGate("progress", { action: "start", id: 1 }, { steps: [] }, ["deps", "evidence"], noWork).block).toBe(false);
+		expect(evaluateGate("edit", { path: "x.ts" }, { steps: [] }, ["artifact"]).block).toBe(false);
+	});
+
+	it("blocks a self-dependency that is not done", () => {
+		const selfDep: GateMirror = { steps: [{ id: 1, status: "pending", depends_on: [1] }] };
+		expect(evaluateGate("progress", { action: "start", id: 1 }, selfDep, ["deps"]).block).toBe(true);
+	});
+
+	it("resolves duplicate step ids by first match (documented Array.find behaviour)", () => {
+		const dupDoneFirst: GateMirror = {
+			steps: [
+				{ id: 1, status: "done", depends_on: [] },
+				{ id: 1, status: "pending", depends_on: [99] },
+				{ id: 2, status: "pending", depends_on: [1] },
+			],
+		};
+		expect(evaluateGate("progress", { action: "start", id: 2 }, dupDoneFirst, ["deps"]).block).toBe(false);
+		const dupPendingFirst: GateMirror = {
+			steps: [
+				{ id: 1, status: "pending", depends_on: [] },
+				{ id: 1, status: "done", depends_on: [] },
+				{ id: 2, status: "pending", depends_on: [1] },
+			],
+		};
+		expect(evaluateGate("progress", { action: "start", id: 2 }, dupPendingFirst, ["deps"]).block).toBe(true);
+	});
+
+	it("rejects non-finite ids", () => {
+		for (const id of [Number.NaN, Number.POSITIVE_INFINITY, "2", true]) {
+			expect(evaluateGate("progress", { action: "start", id }, mirror, ["deps"]).block).toBe(false);
+		}
+	});
+
+	it("artifact: with multiple in-progress steps, any declared artifact allows and undeclared blocks", () => {
+		const multi: GateMirror = {
+			steps: [
+				{ id: 1, status: "in_progress", depends_on: [], artifacts: ["src/a.ts"] },
+				{ id: 2, status: "in_progress", depends_on: [], artifacts: ["src/b.ts"] },
+			],
+		};
+		expect(evaluateGate("edit", { path: "src/b.ts" }, multi, ["artifact"]).block).toBe(false);
+		expect(evaluateGate("edit", { path: "src/nope.ts" }, multi, ["artifact"]).block).toBe(true);
+	});
+
+	it("artifact: an active step with empty artifacts imposes no constraint", () => {
+		const emptyArt: GateMirror = { steps: [{ id: 1, status: "in_progress", depends_on: [], artifacts: [] }] };
+		expect(evaluateGate("edit", { path: "anything.ts" }, emptyArt, ["artifact"]).block).toBe(false);
+	});
+
+	it("artifact: whitespace-only or missing path is allowed (fail-open)", () => {
+		const active: GateMirror = { steps: [{ id: 1, status: "in_progress", depends_on: [], artifacts: ["src/a.ts"] }] };
+		expect(evaluateGate("edit", { path: "   " }, active, ["artifact"]).block).toBe(false);
+		expect(evaluateGate("edit", {}, active, ["artifact"]).block).toBe(false);
+	});
+
+	it("deps takes precedence over evidence when both would block", () => {
+		const v = evaluateGate("progress", { action: "complete", id: 2 }, mirror, ["evidence", "deps"], noWork);
+		expect(v.block).toBe(true);
+		expect(v.reason).toContain("deps not done");
+	});
+
+	it("allows when input is an array or a primitive", () => {
+		expect(evaluateGate("progress", ["start", 2] as never, mirror, ["deps"]).block).toBe(false);
+		expect(evaluateGate("progress", "start" as never, mirror, ["deps"]).block).toBe(false);
+	});
+});
