@@ -53,6 +53,9 @@ result: a local model that behaves like a large-context agent for the work that 
   compacted detail is searched and faulted back in, not guessed.
 - **Persistent kernel & context store** — datasets stay resident in RAM; only summaries
   enter context. Your context window stops being your database.
+- **Repo graph** — one-pass structural map (`/create-graph`) held in the kernel: "where is
+  X / what imports Y / which tests cover Z" answered in a single query returning ~100
+  bytes, instead of scanning files. → `docs/repo-graph.md`
 - **Cross-session memory** — a session summariser archives detail at close; future
   sessions resume with full fidelity. Project knowledge stops dying with the terminal.
 - **Learning loop** — lessons from failures are stored and re-injected when the
@@ -187,7 +190,24 @@ first, so cost per read never scales with file size).
 **Why it exists:** whole-file reads blow up context on large repos and huge logs; map first,
 read slices, and a 2 GB file costs context only for the slice actually examined.
 
-### 10. Quality-of-life extensions
+### 10. Repo graph (`/create-graph` skill + `scripts/repo-graph.py`)
+One Python pass over every `git ls-files` entry (read once, no chunking, no LLM
+summarisation) builds a structural graph — file nodes with sha256/symbols/headings, an
+inverted symbol index, and deduplicated `imports`/`tests`/`links` edges — and loads it
+into the kernel as `_ctxstore_repo_graph`. `/create-graph` runs the build + load +
+verify procedure and reports freshness (`meta["built_at"]`, counts, HEAD); the JSON
+artifact is `.cache/repo-graph.json` (git-ignored). A snapshot, not a live index.
+**Routing:** structural questions query the graph (preflight: `context_store list`;
+rebuild if missing or stale since `meta["built_at"]`); behaviour questions use
+`read_file_chunk` on the `file:line` the graph points at. Codified in `AGENTS.md`.
+**Measured on this repo:** build 0.33 s; structural queries 97–167 bytes returned in
+~0.01–0.03 ms; a repo-wide structural scan is 1 query instead of 141 `read_file_chunk`
+calls / 1.52 MB injected. Regex-level and structural only — a map, not ground truth
+for behaviour.
+→ docs: `docs/repo-graph.md` · code: `scripts/repo-graph.py` · skill:
+`~/.agents/skills/create-graph/SKILL.md` (selected via `.skills`)
+
+### 11. Quality-of-life extensions
 - **Path rewrite** — case-insensitive path resolution (fixes README.md-style casing bugs
   transparently). **Why:** agents that hallucinate path casing fail silently.
 - **`/cc` KV-slot save/restore + attention manager** — seconds → milliseconds when returning to
@@ -202,7 +222,7 @@ read slices, and a 2 GB file costs context only for the slice actually examined.
   thresholds), task-state progress. **Why:** the model and user need to see cache state to
   reason about when to act.
 
-### 11. Inference backend (optional — bring your own)
+### 12. Inference backend (optional — bring your own)
 The stack requires only an OpenAI-compatible endpoint: llama.cpp/llama-swap, Ollama, vLLM,
 LM Studio, or a remote provider. Model lifecycle — loading, swapping, VRAM TTL — belongs to
 your server, not to pi-stack.
@@ -210,18 +230,18 @@ your server, not to pi-stack.
 persistence, embeddings/rerank sidecars) target llama.cpp-family servers and degrade
 gracefully when absent.
 
-### 12. Release & reproducibility
+### 13. Release & reproducibility
 Dependency versions are pinned and verified before every release; the pinning/release
 tooling lives outside this repo. **Why it exists:** an agent stack that silently drifts
 after upgrades is unusable; every component's behavior must be pinned and provable.
 
-### 13. Model-side discipline (`config/pi/SYSTEM.md`)
+### 14. Model-side discipline (`config/pi/SYSTEM.md`)
 System-prompt rules teaching the model to use the mechanisms above: map before reading,
 slices not dumps for code, ingest data once into the kernel and query RAM, keep task state
 current. **Why it exists:** tooling only works if the model actually uses it correctly; the
 system prompt is where behavior is programmed.
 
-### 14. Payload recording & growth analysis (`/payload-record` + `payload_growth`)
+### 15. Payload recording & growth analysis (`/payload-record` + `payload_growth`)
 Opt-in wire-level recording of every provider request (`before_provider_request` hook →
 full payload dumped to `$XDG_STATE_HOME/pi-stack/recordings/`, pruned at 200 files) plus
 a deterministic `payload_growth` tool: per-request token split (system/tools/history),
@@ -236,7 +256,7 @@ Ollama); undercounts on incremental-payload providers (Anthropic threads, Codex 
   `payload_analyze` (growth/expensive/budget) are the same feature set:
   https://github.com/catlain/pi-context-manager
 
-### 15. Type-aware tool-result formatters (`tool-result-formatters`)
+### 16. Type-aware tool-result formatters (`tool-result-formatters`)
 At result time, clean/squeeze large tool outputs by type: bash ANSI-strip +
 blank-line collapse, web_fetch/web_search head/tail truncation, verbose-error
 squeeze. Results under 2k chars pass through untouched. Anything omitted is
@@ -246,7 +266,7 @@ catlain/pi-context-manager (MIT), adapted: raw output is always preserved.
 
 ---
 
-### 16. Web access (`web_search` + `web_fetch`)
+### 17. Web access (`web_search` + `web_fetch`)
 Keyless-by-default web search (duckduckgo out of the box; searxng via `SEARXNG_URL`,
 brave/serpapi with a key) and URL fetching with readable-text extraction — zero
 external dependencies (Node built-ins), server-rendered pages only, binaries refused.
@@ -283,7 +303,7 @@ packages/pi-context/   the agent extensions + tests (the bulk of the repo)
 packages/core/         shared libs (config-paths, optional-infra) + kernel sidecar
 packages/kernel/       python tool + context store + venv bootstrap
 config/pi/             SYSTEM.md + SYSTEM.header.md (system-prompt rules)
-scripts/               install.sh · install-lib.sh
+scripts/               install.sh · install-lib.sh · repo-graph.py
 ```
 
 Per-feature design docs live next to their code.
