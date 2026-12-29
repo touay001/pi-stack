@@ -62,17 +62,35 @@
  *      CPU-side 3B llama-server); unset → grep mode, zero external deps.
  *
  * Ops surface (one tool, action-based — cheaper in tokens than six separate
- * tool schemas): add / start / complete / notes / artifact / get / next /
- * list / summary / reset. Maps 1:1 to the design doc's add_step, start_step,
- * complete_step, get_step, next_pending, summary.
+ * tool schemas): add / start / complete / notes / artifact / verify / get /
+ * next / list / summary / reset. Maps 1:1 to the design doc's add_step, start_step,
+ * complete_step, get_step, next_pending, summary. `verify` is the one
+ * exception: an artifact-existence check recorded separately from the
+ * reported status — it never changes `status`, never blocks `complete`.
+ * Readers derive freshness from the mirror's `updatedAt` (last mutation);
+ * there is no heartbeat.
  *
  * Loaded from ~/.pi/agent/extensions/ (auto-discovered).
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { rename, writeFile, mkdir, appendFile, readFile, stat } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 
 // ─── Data model ─────────────────────────────────────────────────────────────
+
+/** Artifact-existence check recorded separately from the model's reported
+ * `status`. `present`/`missing` mean every / some recorded artifact paths
+ * were stat()-ed; `none` means no artifacts were recorded; `unchecked`
+ * means the check itself could not complete (e.g. a non-ENOENT error).
+ * This says nothing about whether the work is correct — only whether the
+ * paths exist at `checkedAt`. Absent on steps never verified, and cleared
+ * when a new artifact is recorded or a done step is reopened. */
+export interface ArtifactVerification {
+	kind: "artifact_existence";
+	status: "present" | "missing" | "none" | "unchecked";
+	checkedAt: string; // ISO 8601
+	missing: string[];
+}
 
 export interface Step {
 	id: number;
@@ -84,6 +102,7 @@ export interface Step {
 	created_at: string; // ISO 8601, from new Date().toISOString()
 	completed_at?: string;
 	artifacts?: string[];
+	verification?: ArtifactVerification;
 }
 
 interface ProgressDetails {
@@ -125,6 +144,7 @@ const ProgressParams = {
 				"complete",
 				"notes",
 				"artifact",
+				"verify",
 				"get",
 				"next",
 				"list",
@@ -135,11 +155,12 @@ const ProgressParams = {
 				"add(title, depends_on?, notes?) → new pending step; " +
 				"start(id) → mark in_progress; complete(id) → mark done; " +
 				"notes(id, notes) → replace notes; artifact(id, path) → append artifact; " +
+				"verify(id) → check artifact existence (reported status unchanged); " +
 				"get(id) → full detail; next() → next unblocked pending step; " +
 				"list() → all steps; summary() → counts; reset() → clear all",
 		},
 		title: { type: "string", description: "Step title (for add)" },
-		id: { type: "number", description: "Step id (for start/complete/notes/artifact/get)" },
+		id: { type: "number", description: "Step id (for start/complete/notes/artifact/verify/get)" },
 		depends_on: { type: "array", items: { type: "number" }, description: "Dependency step ids (for add)" },
 		notes: { type: "string", description: "Notes text (for add/notes)" },
 		artifact: { type: "string", description: "Artifact path, e.g. file produced (for artifact)" },
@@ -172,6 +193,53 @@ function unfinishedDeps(steps: Step[], step: Step): number[] {
 		const d = findStep(steps, dep);
 		return d !== undefined && d.status !== "done";
 	});
+}
+
+/**
+ * Stat-check recorded artifact paths relative to `cwd` (absolute paths
+ * pass through `resolve` unchanged). Best-effort and never throws: an
+ * ENOENT/ENOTDIR is a confirmed miss; any other error marks the whole
+ * check `unchecked` (the check could not complete), while confirmed misses
+ * are still reported in `missing`.
+ */
+export async function checkArtifactExistence(artifacts: string[], cwd: string): Promise<ArtifactVerification> {
+	const checkedAt = nowIso();
+	if (artifacts.length === 0) return { kind: "artifact_existence", status: "none", checkedAt, missing: [] };
+	const missing: string[] = [];
+	let hadError = false;
+	for (const artifact of artifacts) {
+		try {
+			await stat(resolve(cwd, artifact));
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException | undefined)?.code;
+			if (code === "ENOENT" || code === "ENOTDIR") missing.push(artifact);
+			else hadError = true;
+		}
+	}
+	const status = hadError ? "unchecked" : missing.length > 0 ? "missing" : "present";
+	return { kind: "artifact_existence", status, checkedAt, missing };
+}
+
+/** Age of a mirror write in ms, or null when either timestamp is unparseable. */
+export function mirrorAgeMs(updatedAt: string, now: Date | number | string = Date.now()): number | null {
+	const parsed = Date.parse(updatedAt);
+	const nowMs = now instanceof Date ? now.getTime() : typeof now === "number" ? now : Date.parse(now);
+	if (!Number.isFinite(parsed) || !Number.isFinite(nowMs)) return null;
+	return nowMs - parsed;
+}
+
+/** Stale when the mirror's age exceeds `thresholdMs` (strictly). Null when
+ *  the mirror is absent, `updatedAt` is unparseable, or the threshold is
+ *  not a finite non-negative number. Reader picks the threshold — the
+ *  mirror itself carries no freshness flag and no heartbeat. */
+export function isMirrorStale(
+	mirror: Pick<ProgressMirror, "updatedAt"> | null,
+	now: Date | number | string = Date.now(),
+	thresholdMs: number,
+): boolean | null {
+	if (!mirror || !Number.isFinite(thresholdMs) || thresholdMs < 0) return null;
+	const age = mirrorAgeMs(mirror.updatedAt, now);
+	return age === null ? null : age > thresholdMs;
 }
 
 /**
@@ -408,6 +476,7 @@ export function buildDeterministicSummary(steps: Step[], prep: PreparationLike):
 			lines.push(`#${s.id} [${s.status}] ${s.title}`);
 			if (s.notes) lines.push(`  notes: ${truncate(s.notes, 300)}`);
 			if (s.artifacts?.length) lines.push(`  artifacts: ${s.artifacts.join(", ")}`);
+			if (s.verification) lines.push(`  verification: ${s.verification.kind} ${s.verification.status} (checked ${s.verification.checkedAt})`);
 		}
 		lines.push("");
 	}
@@ -792,11 +861,12 @@ export function progressBuffer(pi: ExtensionAPI): void {
 			"re-injected as [TASK STATE] each turn, so it survives compaction and reloads. " +
 			"Prefer this over re-deriving the plan from the transcript.",
 		promptSnippet:
-			"progress — durable multi-step task state (add/start/complete/get/next); current state is re-injected each turn",
+			"progress — durable multi-step task state (add/start/complete/verify/get/next); current state is re-injected each turn",
 		promptGuidelines: [
 			"For multi-step tasks, first create steps with the progress tool, then start each step before working on it and complete it when finished.",
 			"The [TASK STATE] block in context is the live plan status — trust it and keep it current instead of re-reading old transcript.",
 			"Park details you will need later in step notes/artifacts; use recall to retrieve compacted-away detail instead of guessing.",
+			"Call verify(id) after recording artifacts when you want artifact existence checked separately from completion; verify never changes the reported status.",
 		],
 		parameters: ProgressParams,
 
@@ -858,6 +928,7 @@ export function progressBuffer(pi: ExtensionAPI): void {
 					mutationSucceeded();
 					step.status = "in_progress";
 					step.completed_at = undefined;
+					step.verification = undefined;
 					const blockers = unfinishedDeps(steps, step);
 					const warn = blockers.length > 0 ? ` (warning: deps not done: ${fmtIds(blockers)})` : "";
 					return done(`Started #${step.id}: ${step.title}${warn}`, "start");
@@ -902,8 +973,26 @@ export function progressBuffer(pi: ExtensionAPI): void {
 					if (!step) return done(`#${params.id} not found`, "artifact", `#${params.id} not found`);
 					if (!params.artifact?.trim()) return done("artifact path required", "artifact", "artifact path required");
 					step.artifacts = [...(step.artifacts ?? []), params.artifact.trim()];
+					step.verification = undefined;
 					mutationSucceeded();
 					return done(`Artifact added to #${step.id}: ${params.artifact.trim()}`, "artifact");
+				}
+
+				case "verify": {
+					const step = findStep(steps, params.id ?? -1);
+					if (!step) return done(`#${params.id} not found`, "verify", `#${params.id} not found`);
+					const verification = await checkArtifactExistence(step.artifacts ?? [], ctx.sessionManager.getCwd());
+					step.verification = verification;
+					mutationSucceeded();
+					const detail =
+						verification.status === "present" ? `${step.artifacts?.length ?? 0} artifact(s) present`
+							: verification.status === "missing" ? `missing: ${verification.missing.join(", ")}`
+							: verification.status === "none" ? "no artifacts recorded"
+							: "check could not complete";
+					return done(
+						`Verified #${step.id}: artifact_existence ${verification.status} (${detail}; checked ${verification.checkedAt}) — reported status unchanged: ${step.status}.`,
+						"verify",
+					);
 				}
 
 				case "get": {
@@ -1090,5 +1179,8 @@ function describeStep(steps: Step[], step: Step): string {
 		: "";
 	const notes = step.notes ? `\nnotes: ${step.notes}` : "";
 	const artifacts = step.artifacts?.length ? `\nartifacts: ${step.artifacts.join(", ")}` : "";
-	return `#${step.id} [${step.status}] ${step.title}${deps}${notes}${artifacts}\ncreated: ${step.created_at}${step.completed_at ? ` · completed: ${step.completed_at}` : ""}`;
+	const verification = step.verification
+		? `\nverification: ${step.verification.kind} ${step.verification.status} (checked ${step.verification.checkedAt}${step.verification.missing.length ? `; missing: ${step.verification.missing.join(", ")}` : ""})`
+		: "";
+	return `#${step.id} [${step.status}] ${step.title}${deps}${notes}${artifacts}${verification}\ncreated: ${step.created_at}${step.completed_at ? ` · completed: ${step.completed_at}` : ""}`;
 }

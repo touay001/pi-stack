@@ -112,6 +112,15 @@ LLM call. `recall` searches the compacted-away archive by keyword (grep or LLM-c
 digest). **Why it exists:** small-context models lose orientation after compaction; this is
 the anchor that makes forgetting survivable.
 
+Reported state is the model's claim: `complete` marks a step done without checking anything.
+`verify(id)` is a separate, best-effort artifact-existence check — it `stat()`s the recorded
+artifact paths relative to the session `cwd` and records `verification` on the step
+(`kind: "artifact_existence"`, `status: present | missing | none | unchecked`, `checkedAt`,
+`missing`), without changing the step's status. Existence is not correctness. The
+`.progress.json` mirror is written atomically on mutation only, so its `updatedAt` is the last
+mutation, not a heartbeat: readers derive freshness from its age and should render
+in-progress work as stale/unknown past their own threshold.
+
 ### 3. Context Budget Manager
 Predictive, pre-request governance of the context window:
 
